@@ -1,0 +1,21 @@
+[Unit]
+Description=wftp signaling server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/wftp-signal -addr :8070 -registry /var/lib/wftp-signal/hosts.json
+# Writable folder for the registry (/var/lib/wftp-signal).
+StateDirectory=wftp-signal
+# Registration and TURN settings; the leading "-" makes the file optional.
+EnvironmentFile=-/etc/wftp/signal.env
+Restart=always
+RestartSec=2
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

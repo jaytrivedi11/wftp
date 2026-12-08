@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Main window: commands defined by this app and event listening only",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

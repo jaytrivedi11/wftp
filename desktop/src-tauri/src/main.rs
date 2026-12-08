@@ -1,0 +1,435 @@
+//! Tauri shell: exposes the connection to the web UI.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod config;
+mod edits;
+mod session;
+#[cfg(test)]
+mod tests;
+
+use config::{Host, Store};
+use edits::Edits;
+use serde::Serialize;
+use session::{Connection, Entry, Expect, OpError, Stamp};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri_plugin_dialog::DialogExt;
+
+/// Lock order, where both are needed: `edits` before `conn`.
+#[derive(Default)]
+struct AppState {
+    conn: Mutex<Option<Connection>>,
+    edits: Mutex<Edits>,
+    /// The built-in editor holds unsaved text.
+    dirty: AtomicBool,
+    quitting: AtomicBool,
+    /// Bumped by every connect and disconnect, so an abandoned attempt that
+    /// finishes late is thrown away.
+    generation: AtomicU64,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Runs blocking work off the UI thread.
+async fn blocking<T: Send + 'static>(
+    app: AppHandle,
+    f: impl FnOnce(&AppHandle, &AppState) -> Result<T, OpError> + Send + 'static,
+) -> Result<T, OpError> {
+    tauri::async_runtime::spawn_blocking(move || f(&app, &app.state::<AppState>()))
+        .await
+        .map_err(|e| OpError::Failed(e.to_string()))?
+}
+
+fn not_connected() -> OpError {
+    OpError::Failed("not connected".into())
+}
+
+/// Drops a dead connection and tells the UI.
+fn drop_if_dead(app: &AppHandle, slot: &mut Option<Connection>) {
+    if slot.as_ref().is_some_and(|c| !c.alive()) {
+        *slot = None;
+        let _ = app.emit("connection-lost", ());
+    }
+}
+
+async fn with_conn<T: Send + 'static>(
+    app: AppHandle,
+    f: impl FnOnce(&AppHandle, &Connection) -> Result<T, OpError> + Send + 'static,
+) -> Result<T, OpError> {
+    blocking(app, move |app, state| {
+        let mut slot = lock(&state.conn);
+        let result = f(app, slot.as_ref().ok_or_else(not_connected)?);
+        if matches!(result, Err(OpError::Failed(_))) {
+            drop_if_dead(app, &mut slot);
+        }
+        result
+    })
+    .await
+}
+
+#[derive(Serialize)]
+struct HostList {
+    hosts: Vec<Host>,
+    editor: String,
+    path: String,
+    default_signal: &'static str,
+}
+
+fn host_list(store: Store) -> HostList {
+    HostList {
+        hosts: store.hosts,
+        editor: store.editor,
+        path: config::store_path().display().to_string(),
+        default_signal: config::DEFAULT_SIGNAL,
+    }
+}
+
+/// Applies `change` to the saved list. Commands without `async` run one at a
+/// time on the main thread, so changes cannot overwrite each other.
+fn update<T>(change: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<(T, HostList), String> {
+    let mut store = config::load()?;
+    let value = change(&mut store)?;
+    config::save(&store)?;
+    Ok((value, host_list(store)))
+}
+
+#[tauri::command]
+fn get_hosts() -> Result<HostList, String> {
+    config::load().map(host_list)
+}
+
+/// Returns the key of the saved entry along with the new list.
+#[tauri::command]
+fn save_host(host: Host) -> Result<(String, HostList), String> {
+    update(|s| s.put(host))
+}
+
+#[tauri::command]
+fn remove_host(key: String) -> Result<HostList, String> {
+    update(|s| {
+        s.remove(&key);
+        Ok(())
+    })
+    .map(|(_, list)| list)
+}
+
+#[tauri::command]
+fn set_editor(editor: String) -> Result<HostList, String> {
+    update(|s| {
+        s.editor = editor.trim().into();
+        Ok(())
+    })
+    .map(|(_, list)| list)
+}
+
+#[tauri::command]
+fn parse_pairing(code: String) -> Result<Host, String> {
+    config::parse_pairing(&code)
+}
+
+/// Returns the identity of the machine connected to.
+#[tauri::command]
+async fn connect(app: AppHandle, key: String) -> Result<String, OpError> {
+    blocking(app, move |app, state| {
+        let store = config::load().map_err(OpError::Failed)?;
+        let host = store.host(&key).ok_or_else(|| OpError::Failed("that host was removed".into()))?;
+        let app = app.clone();
+        let log: session::Log = Arc::new(move |line| {
+            let _ = app.emit("log", line);
+        });
+        let mine = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        // Close the previous host's connection before opening the next.
+        *lock(&state.conn) = None;
+        let conn = session::connect(host, log).map_err(OpError::Failed)?;
+        let mut slot = lock(&state.conn);
+        if state.generation.load(Ordering::SeqCst) != mine {
+            return Err(OpError::Failed("connection attempt cancelled".into()));
+        }
+        *slot = Some(conn);
+        Ok(host.identity())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn disconnect(app: AppHandle) -> Result<(), OpError> {
+    blocking(app, |_, state| {
+        state.generation.fetch_add(1, Ordering::SeqCst);
+        *lock(&state.conn) = None;
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn list(app: AppHandle, path: String) -> Result<Vec<Entry>, OpError> {
+    with_conn(app, move |_, c| c.list(&path)).await
+}
+
+#[derive(Serialize)]
+struct TextFile {
+    text: String,
+    stamp: Stamp,
+}
+
+#[tauri::command]
+async fn read_file(app: AppHandle, path: String) -> Result<TextFile, OpError> {
+    with_conn(app, move |_, c| c.read_text(&path).map(|(text, stamp)| TextFile { text, stamp })).await
+}
+
+/// `stamp` is what the file looked like when opened; absent means overwrite.
+#[tauri::command]
+async fn save_file(app: AppHandle, path: String, text: String, stamp: Option<Stamp>) -> Result<Stamp, OpError> {
+    let expect = stamp.map_or(Expect::Any, Expect::Unchanged);
+    with_conn(app, move |_, c| {
+        c.write(&path, &mut text.as_bytes(), text.len() as u64, expect, &mut |_, _| {})
+    })
+    .await
+}
+
+#[tauri::command]
+async fn mkdir(app: AppHandle, path: String) -> Result<(), OpError> {
+    with_conn(app, move |_, c| c.mkdir(&path)).await
+}
+
+#[tauri::command]
+async fn rename(app: AppHandle, from: String, to: String) -> Result<(), OpError> {
+    with_conn(app, move |_, c| c.rename(&from, &to)).await
+}
+
+#[tauri::command]
+async fn delete(app: AppHandle, path: String, is_dir: bool) -> Result<(), OpError> {
+    with_conn(app, move |_, c| c.delete(&path, is_dir)).await
+}
+
+/// Reports transfer progress to the UI, at most a few times a second.
+fn progress(app: &AppHandle, label: String) -> impl FnMut(u64, u64) {
+    let app = app.clone();
+    let mut last = Instant::now();
+    move |done, total| {
+        if last.elapsed() >= Duration::from_millis(150) {
+            last = Instant::now();
+            let _ = app.emit("progress", (label.clone(), done, total));
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Picked {
+    path: String,
+    name: String,
+}
+
+#[tauri::command]
+async fn pick_file(app: AppHandle) -> Result<Option<Picked>, OpError> {
+    blocking(app, |app, _| {
+        let path = app.dialog().file().blocking_pick_file().and_then(|f| f.into_path().ok());
+        Ok(path.map(|p| Picked {
+            name: p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            path: p.display().to_string(),
+        }))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn upload(app: AppHandle, local: PathBuf, remote: String, overwrite: bool) -> Result<(), OpError> {
+    let expect = if overwrite { Expect::Any } else { Expect::Absent };
+    with_conn(app, move |app, c| {
+        let mut report = progress(app, format!("Uploading {remote}"));
+        c.upload(&local, &remote, expect, &mut report).map(drop)
+    })
+    .await
+}
+
+/// Returns the saved location, or nothing when the user cancels.
+#[tauri::command]
+async fn download(app: AppHandle, remote: String, name: String) -> Result<Option<String>, OpError> {
+    // Ask first, so the connection is not held while the dialog is open.
+    let target = blocking(app.clone(), move |app, _| {
+        Ok(app.dialog().file().set_file_name(name).blocking_save_file().and_then(|f| f.into_path().ok()))
+    })
+    .await?;
+    let Some(local) = target else { return Ok(None) };
+    with_conn(app, move |app, c| {
+        let mut report = progress(app, format!("Downloading {remote}"));
+        c.download(&remote, &local, &mut report)?;
+        Ok(Some(local.display().to_string()))
+    })
+    .await
+}
+
+/// Opens `file` with `editor`, or the system default app when `editor` is empty.
+fn launch_editor(editor: &str, file: &Path) -> Result<(), String> {
+    let editor = editor.trim();
+    if editor.is_empty() {
+        return open::that_detached(file).map_err(|e| format!("could not open the file: {e}"));
+    }
+    let mut cmd = if cfg!(target_os = "macos") && (editor.ends_with(".app") || !editor.contains('/')) {
+        let mut c = Command::new("open");
+        c.args(["-a", editor]);
+        c
+    } else {
+        Command::new(editor)
+    };
+    let mut child = cmd.arg(file).spawn().map_err(|e| format!("could not start editor '{editor}': {e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+#[tauri::command]
+async fn edit_external(app: AppHandle, remote: String, name: String) -> Result<(), OpError> {
+    blocking(app, move |app, state| {
+        // The name comes from the host: never let it leave the edit folder.
+        let name = Path::new(&name)
+            .file_name()
+            .ok_or_else(|| OpError::Failed("unusable file name".into()))?
+            .to_owned();
+        let editor = config::load().map_err(OpError::Failed)?.editor;
+        let mut edits = lock(&state.edits);
+        let mut slot = lock(&state.conn);
+        let conn = slot.as_ref().ok_or_else(not_connected)?;
+        // Keep unsent changes instead of downloading over them.
+        let local = match edits.local_for(&conn.host, &remote) {
+            Some(local) => local,
+            None => {
+                let id = std::time::UNIX_EPOCH.elapsed().map(|d| d.as_nanos()).unwrap_or(0);
+                let dir = config::config_dir().join("edits").join(id.to_string());
+                std::fs::create_dir_all(&dir).map_err(|e| OpError::Failed(e.to_string()))?;
+                let local = dir.join(name);
+                let mut report = progress(app, format!("Downloading {remote}"));
+                let stamp = match conn.download(&remote, &local, &mut report) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        drop_if_dead(app, &mut slot);
+                        return Err(e);
+                    }
+                };
+                edits.add(&conn.host, &remote, local.clone(), stamp);
+                local
+            }
+        };
+        launch_editor(&editor, &local).map_err(OpError::Failed)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn resolve_edit(app: AppHandle, remote: String, overwrite: bool) -> Result<Option<String>, OpError> {
+    blocking(app, move |_, state| {
+        let mut edits = lock(&state.edits);
+        let slot = lock(&state.conn);
+        let conn = slot.as_ref().ok_or_else(not_connected)?;
+        let kept = edits.resolve(conn, &remote, overwrite)?;
+        Ok(kept.map(|p| p.display().to_string()))
+    })
+    .await
+}
+
+#[tauri::command]
+fn set_dirty(state: tauri::State<AppState>, dirty: bool) {
+    state.dirty.store(dirty, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn quit(app: AppHandle) {
+    app.state::<AppState>().quitting.store(true, Ordering::SeqCst);
+    app.exit(0);
+}
+
+/// What would be lost by quitting now. Must not block the UI thread.
+fn quit_warnings(state: &AppState) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if state.dirty.load(Ordering::SeqCst) {
+        warnings.push("The editor has unsaved text.".to_string());
+    }
+    if matches!(state.conn.try_lock(), Err(TryLockError::WouldBlock)) {
+        warnings.push("An operation is still running.".to_string());
+    }
+    if let Ok(edits) = state.edits.try_lock() {
+        for path in edits.unsynced() {
+            warnings.push(format!("Not uploaded yet (the local copy is kept): {path}"));
+        }
+    }
+    warnings
+}
+
+/// Uploads external edits and notices a dead link.
+fn background(app: AppHandle) {
+    let mut checked = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let state = app.state::<AppState>();
+        let mut edits = lock(&state.edits);
+        // Skip this round rather than queue behind a long transfer.
+        let Ok(mut slot) = state.conn.try_lock() else { continue };
+        let events = slot.as_ref().map(|c| edits.tick(c)).unwrap_or_default();
+        let failed = events.iter().any(|e| matches!(e, edits::EditEvent::Failed { .. }));
+        for e in events {
+            let _ = app.emit("edit", e);
+        }
+        if failed || checked.elapsed() >= Duration::from_secs(10) {
+            checked = Instant::now();
+            drop_if_dead(&app, &mut slot);
+        }
+    }
+}
+
+fn main() {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            get_hosts, save_host, remove_host, set_editor, parse_pairing, connect, disconnect, list, read_file, save_file, mkdir,
+            rename, delete, pick_file, upload, download, edit_external, resolve_edit, set_dirty,
+            quit
+        ])
+        .setup(|app| {
+            let handle = app.handle().clone();
+            std::thread::spawn(move || background(handle));
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let warnings = quit_warnings(&window.state::<AppState>());
+                if !warnings.is_empty() {
+                    api.prevent_close();
+                    let _ = window.emit("confirm-quit", warnings);
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("failed to start wftp");
+
+    app.run(|app, event| match event {
+        // Cmd+Q and the Dock menu do not close the window first.
+        tauri::RunEvent::ExitRequested { api, .. } => {
+            let state = app.state::<AppState>();
+            let warnings = quit_warnings(&state);
+            if !state.quitting.load(Ordering::SeqCst) && !warnings.is_empty() {
+                api.prevent_exit();
+                let _ = app.emit("confirm-quit", warnings);
+            }
+        }
+        tauri::RunEvent::Exit => {
+            let state = app.state::<AppState>();
+            if let Ok(mut edits) = state.edits.try_lock() {
+                edits.clean_up();
+            }
+            // Stop the gateway process.
+            if let Ok(mut conn) = state.conn.try_lock() {
+                *conn = None;
+            }
+        }
+        _ => {}
+    });
+}

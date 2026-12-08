@@ -1,0 +1,37 @@
+# coturn settings for wftp. Copy to /etc/turnserver.conf and fill in.
+
+listening-port=3478
+realm=wftp
+fingerprint
+
+# Time-limited credentials issued by wftp-signal.
+use-auth-secret
+# Same value as TURN_SECRET in /etc/wftp/signal.env
+static-auth-secret=CHANGE_ME
+
+# The server's public address
+external-ip=YOUR_SERVER_IP
+
+# UDP ports used for relaying; open them in the firewall
+min-port=49160
+max-port=49660
+
+# Bound what the relay can be used for. Without these, relay users could reach
+# services on the server's private networks.
+no-multicast-peers
+denied-peer-ip=0.0.0.0-0.255.255.255
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=100.64.0.0-100.127.255.255
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.168.0.0-192.168.255.255
+denied-peer-ip=::1
+denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+
+# Bandwidth and abuse limits; adjust to your server.
+total-quota=200
+# max-bps is bytes per second for each session
+# max-bps=2000000
+no-cli

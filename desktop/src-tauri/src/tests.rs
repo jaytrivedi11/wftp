@@ -1,0 +1,159 @@
+//! End to end against real `wftp-signal`, `wftpd` and `wftp` programs.
+//! Run `make build` first, then: cargo test -- --ignored
+
+use crate::config;
+use crate::edits::{EditEvent, Edits};
+use crate::session::{self, Expect, OpError};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+struct Proc(Child);
+impl Drop for Proc {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start(bin: &Path, args: &[&str]) -> Proc {
+    Proc(Command::new(bin).args(args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("run `make build` first"))
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    for _ in 0..50 {
+        if ready() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    panic!("timed out");
+}
+
+fn settle() {
+    std::thread::sleep(Duration::from_millis(800));
+}
+
+#[test]
+#[ignore]
+fn end_to_end() {
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin");
+    let tmp = std::env::temp_dir().join(format!("wftp-desktop-test-{}", std::process::id()));
+    let share = tmp.join("share");
+    std::fs::create_dir_all(&share).unwrap();
+    // Keep the gateway's host key out of the real config folder.
+    // SAFETY: this is the only test that runs with --ignored.
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", tmp.join("config")) };
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let signal_addr = format!("127.0.0.1:{port}");
+    let signal_url = format!("ws://{signal_addr}");
+    let _signal = start(&bin.join("wftp-signal"), &["-addr", &signal_addr]);
+    wait_until(|| std::net::TcpStream::connect(&signal_addr).is_ok());
+
+    // Set the host up the way a user does, and pair using the printed code.
+    let host_config = tmp.join("host.toml");
+    let host_config = host_config.to_str().unwrap();
+    let init = Command::new(bin.join("wftpd"))
+        .args(["-config", host_config, "-init", "-signal", &signal_url, "-name", "Test box"])
+        .args(["-root", share.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let printed = String::from_utf8(init.stdout).unwrap();
+    let code = printed.split_whitespace().find(|w| w.starts_with("wftp1:")).unwrap();
+    let cfg = config::parse_pairing(code).unwrap();
+    assert_eq!((cfg.name.as_str(), cfg.signal.as_str()), ("Test box", signal_url.as_str()));
+    let host = start(&bin.join("wftpd"), &["-config", host_config]);
+
+    // The host needs a moment to register with the signaling server.
+    let mut conn = None;
+    wait_until(|| {
+        conn = session::connect(&cfg, Arc::new(|l| eprintln!("{l}"))).ok();
+        conn.is_some()
+    });
+    let conn = conn.unwrap();
+    let read = |name: &str| std::fs::read_to_string(share.join(name)).unwrap();
+    let none = &mut |_, _| {};
+    let write = |path: &str, body: &str, expect| {
+        conn.write(path, &mut body.as_bytes(), body.len() as u64, expect, &mut |_, _| {})
+    };
+    let names = || conn.list("/").unwrap().into_iter().map(|e| e.name).collect::<Vec<_>>();
+
+    // create, then refuse to overwrite without consent
+    write("/a.txt", "one", Expect::Absent).unwrap();
+    assert!(matches!(write("/a.txt", "two", Expect::Absent), Err(OpError::Conflict(_))));
+    assert_eq!(read("a.txt"), "one");
+
+    // replacing leaves no temporary files behind
+    write("/a.txt", "three", Expect::Any).unwrap();
+    assert_eq!(read("a.txt"), "three");
+    assert_eq!(names(), ["a.txt"]);
+
+    // a change made on the host is detected
+    let (_, stamp) = conn.read_text("/a.txt").unwrap();
+    std::fs::write(share.join("a.txt"), "changed on host").unwrap();
+    assert!(matches!(write("/a.txt", "mine", Expect::Unchanged(stamp)), Err(OpError::Conflict(_))));
+    assert_eq!(read("a.txt"), "changed on host");
+
+    // large transfer both ways
+    let big = vec![7u8; 4 * 1024 * 1024];
+    let local = tmp.join("big.bin");
+    std::fs::write(&local, &big).unwrap();
+    conn.upload(&local, "/big.bin", Expect::Absent, none).unwrap();
+    let back = tmp.join("back.bin");
+    conn.download("/big.bin", &back, none).unwrap();
+    assert!(std::fs::read(&back).unwrap() == big);
+
+    // a failed download must not damage the existing local file
+    assert!(conn.download("/missing", &back, none).is_err());
+    assert!(std::fs::read(&back).unwrap() == big);
+
+    // folders and rename
+    conn.mkdir("/d").unwrap();
+    assert!(conn.rename("/a.txt", "/big.bin").is_err());
+    conn.rename("/a.txt", "/d/a.txt").unwrap();
+    conn.delete("/d/a.txt", false).unwrap();
+    conn.delete("/d", true).unwrap();
+    conn.delete("/big.bin", false).unwrap();
+
+    // external editing: saves are uploaded, host changes raise a conflict
+    write("/e.txt", "start", Expect::Absent).unwrap();
+    let copy = tmp.join("edit").join("e.txt");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    let base = conn.download("/e.txt", &copy, none).unwrap();
+    let mut edits = Edits::default();
+    edits.add(&conn.host, "/e.txt", copy.clone(), base);
+    assert!(edits.unsynced().is_empty());
+
+    std::fs::write(&copy, "saved in editor").unwrap();
+    assert!(edits.tick(&conn).is_empty()); // waits for the file to settle
+    settle();
+    assert!(matches!(edits.tick(&conn)[..], [EditEvent::Uploaded { .. }]));
+    assert_eq!(read("e.txt"), "saved in editor");
+
+    std::fs::write(share.join("e.txt"), "someone else's change").unwrap();
+    std::fs::write(&copy, "my second save").unwrap();
+    edits.tick(&conn);
+    settle();
+    assert!(matches!(edits.tick(&conn)[..], [EditEvent::Conflict { .. }]));
+    assert_eq!(read("e.txt"), "someone else's change");
+    edits.clean_up();
+    assert!(copy.exists(), "unsent changes must be kept");
+    edits.resolve(&conn, "/e.txt", true).unwrap();
+    assert_eq!(read("e.txt"), "my second save");
+
+    // losing the host is noticed, and unsent changes survive
+    drop(host);
+    std::fs::write(&copy, "saved while offline").unwrap();
+    edits.tick(&conn);
+    settle();
+    assert!(matches!(edits.tick(&conn)[..], [EditEvent::Failed { .. }]));
+    assert!(!conn.alive());
+    edits.clean_up();
+    assert!(copy.exists());
+
+    drop(conn);
+    let _ = std::fs::remove_dir_all(tmp);
+}

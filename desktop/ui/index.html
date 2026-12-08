@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>wftp</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <aside>
+    <h1>Hosts</h1>
+    <ul id="hosts"></ul>
+    <button id="add-host" class="primary">+ Add host</button>
+    <button id="settings">Settings</button>
+  </aside>
+
+  <section id="content">
+  <header>
+    <div class="bar">
+      <button id="connect" class="primary">Connect</button>
+      <button id="edit-host">Edit host</button>
+      <button id="remove-host">Remove</button>
+      <button id="log-toggle">Log</button>
+      <span id="host" class="muted"></span>
+      <span class="spacer"></span>
+      <input id="search" type="search" placeholder="Search this folder (Ctrl/Cmd+F)" hidden>
+    </div>
+    <div id="nav" class="bar" hidden>
+      <button id="back" title="Back to parent folder">←</button>
+      <button id="refresh">Refresh</button>
+      <nav id="crumbs"></nav>
+      <input id="path" type="text" spellcheck="false" hidden>
+    </div>
+    <div id="actions" class="bar" hidden>
+      <button id="upload">Upload</button>
+      <button id="mkdir">New folder</button>
+      <span class="divider"></span>
+      <button id="edit" data-sel>Edit</button>
+      <button id="quick" data-sel title="Edit inside this app">Quick edit</button>
+      <button id="download" data-sel>Download</button>
+      <button id="rename" data-sel>Rename</button>
+      <button id="delete" data-sel class="danger">Delete</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="empty" class="empty">Not connected.</div>
+    <div id="browser" hidden>
+      <table>
+        <thead><tr><th>Name</th><th class="size">Size</th><th class="date">Modified</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <p id="nothing" class="empty" hidden></p>
+    </div>
+    <div id="editor" hidden>
+      <div class="bar">
+        <code id="editor-path"></code>
+        <span id="unsaved" hidden>● unsaved</span>
+        <span class="spacer"></span>
+        <button id="save" class="primary">Save</button>
+        <button id="close">Close</button>
+      </div>
+      <textarea id="text" spellcheck="false" wrap="off"></textarea>
+    </div>
+  </main>
+
+  <pre id="log" hidden></pre>
+  <footer>
+    <span id="status"></span>
+    <progress id="progress" max="1" hidden></progress>
+  </footer>
+  </section>
+
+  <dialog id="dialog">
+    <form method="dialog">
+      <h2 id="dialog-title"></h2>
+      <div id="dialog-body"></div>
+      <menu>
+        <button value="cancel" id="dialog-cancel" formnovalidate>Cancel</button>
+        <button value="ok" id="dialog-ok" class="primary">OK</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <script src="main.js"></script>
+</body>
+</html>
