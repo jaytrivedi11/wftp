@@ -261,3 +261,7 @@ deploy/           systemd unit and example server settings
 ```
 
 Bug reports and pull requests are welcome.
+
+## License
+
+[MIT](LICENSE) © 2026 Jay Trivedi
