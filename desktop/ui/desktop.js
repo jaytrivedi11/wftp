@@ -83,4 +83,4 @@ async function open(title, askPassword, closed) {
 }
 
 $('desktop-close').onclick = end;
-window.remoteDesktop = { open, close: end };
+window.desktopView = { open, close: end };

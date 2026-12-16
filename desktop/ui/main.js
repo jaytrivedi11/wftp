@@ -202,7 +202,7 @@ async function remoteDesktop(key) {
   const name = findHost(key).name;
   status('Opening the remote desktop…');
   try {
-    await window.remoteDesktop.open(`${name}: remote desktop`, async () => {
+    await window.desktopView.open(`${name}: remote desktop`, async () => {
       const input = field('VNC password', '', 'password');
       const ok = await ask({ title: `VNC password for ${name}`, body: [input.wrap], ok: 'Continue' });
       return ok ? input.input.value : null;
@@ -447,7 +447,7 @@ async function connect(key) {
 }
 
 async function disconnect() {
-  window.remoteDesktop?.close();
+  window.desktopView?.close();
   state.attempt++;
   state.link = 'off';
   render();
