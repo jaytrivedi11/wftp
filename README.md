@@ -4,7 +4,7 @@ Share a folder from any machine and reach it from any SFTP GUI (Cyberduck,
 etc.) with a direct peer-to-peer WebRTC link — no open ports on the host.
 
 ```
-Cyberduck ──SFTP/SSH──▶ wftp (local gateway) ══WebRTC data channel══▶ wftpd (host) ──▶ shared folder
+Cyberduck ──SFTP/SSH──▶ wftp (local gateway) ══WebRTC data channel══▶ wftp start (host) ──▶ shared folder
                                    ╲                                   ╱
                                     ╲── signaling (offer/answer/ICE) ──╱
                                             wftp-signal server
@@ -13,8 +13,7 @@ Cyberduck ──SFTP/SSH──▶ wftp (local gateway) ══WebRTC data channel
 | Binary        | Role                                                                 |
 |---------------|----------------------------------------------------------------------|
 | `wftp-signal` | Signaling server (WebSocket). Relays SDP/ICE only, never file data.  |
-| `wftpd`       | Host agent. Registers an ID, serves a directory as SFTP over WebRTC. |
-| `wftp`        | Client. Local SSH/SFTP gateway that tunnels into the host.           |
+| `wftp`        | Shares a folder (`wftp start`) or connects to one (`wftp connect`).  |
 | `desktop/`    | Tauri desktop app: file browser + editor; drives the `wftp` gateway. |
 
 ## Setup (once)
@@ -34,8 +33,8 @@ curl http://SERVER:8070/healthz            # -> ok
 **Who may register hosts** — put a `REGISTRATION_TOKEN` in
 `/etc/wftp/signal.env` (see `deploy/signal.env.example`), then
 `systemctl restart wftp-signal`. A new host needs it once:
-`wftpd -init -registration-token <token>`, or `registration_token` in an
-existing `host.toml`.
+`wftp start --registration-token <token>`, or
+`wftp config set registration_token <token>`.
 
 **TURN relay (recommended)** — needed when the two networks cannot connect
 directly. Run these on the server, from copies of the files in `deploy/`:
@@ -51,28 +50,44 @@ On some Debian/Ubuntu releases, also set `TURNSERVER_ENABLED=1` in
 `/etc/default/coturn`.
 
 `wftp-signal` hands hosts and clients one-hour TURN credentials; the TURN secret
-stays on the server. To check the relay, run `./bin/wftp -relay-only` and
+stays on the server. To check the relay, run `wftp connect -relay-only` and
 connect with an SFTP client. Relayed file traffic uses the server's bandwidth.
 
-**2. Host machine** (the one whose files you want to reach)
+**2. Install `wftp`** on each machine (needs Go):
 ```sh
-make build
-./bin/wftpd -init -root ~/Documents   # writes ~/.config/wftp/host.toml, prints a pairing code
-./bin/wftpd                           # from now on, just this
+make install             # installs to $(go env GOPATH)/bin; add that to your PATH
 ```
-Run `./bin/wftpd -pair` to print the code again for another device. The code
-contains the secret, so treat it like a password. `-name` sets the label shown
-in the app.
 
-**3. Client machine**
+**3. Share a folder** (on the machine whose files you want to reach)
+```sh
+wftp start ~/Documents   # first run sets up and prints a pairing code
+wftp status
+wftp stop
+```
+
+| Command | What it does |
+|---|---|
+| `wftp start [folder]` | Share a folder in the background. Without a folder: the saved one, or `~/wftp-share` on first run. |
+| `wftp status` / `stop` / `restart` | Check, stop, or apply changed settings. |
+| `wftp pair` | Print the pairing code again. It contains the secret, so treat it like a password. |
+| `wftp config` | Show settings. |
+| `wftp config set read_only true` | Change one setting. |
+| `wftp edit` | Open the settings file in your editor. |
+| `wftp logs` | Show the log. |
+
+Settings are in `~/.config/wftp/host.toml`. `wftp start` does not start again
+by itself after a reboot; for that, run `wftp start --foreground` from a
+service manager.
+
+**4. Connect**
 
 In the desktop app (below), click **Add host** and paste the pairing code.
 Repeat for every machine you want in the list.
 
 For Cyberduck and other SFTP clients, use the command line instead:
 ```sh
-./bin/wftp -init -secret <secret-from-step-2> -host <id-from-step-2>
-./bin/wftp               # local SFTP gateway on 127.0.0.1:2222 (for Cyberduck etc.)
+wftp connect --init -secret <secret> -host <id>
+wftp connect             # local SFTP server on 127.0.0.1:2222
 ```
 The desktop app:
 
@@ -92,8 +107,7 @@ app asks before replacing a file, including one that changed on the host since
 you opened it. External edit copies are kept in `~/.config/wftp/edits/` while
 they hold changes that have not been uploaded.
 
-Flags on any binary override the config file (`-signal`, `-host`, `-id`,
-`-root`, `-read-only`, `-stun`, `-config`, `-v`).
+Run `wftp <command> -h` to see its options.
 
 ## Layout
 
@@ -118,7 +132,7 @@ deploy/          systemd unit for the signaling server
   handshake that is bound to the certificates of that connection. A signaling
   server (or anyone tampering with signaling) that puts itself in the middle
   fails the handshake. It can still block connections.
-- The secret is the only protection: use the random one `wftpd -init` makes. A
+- The secret is the only protection: use the random one `wftp start` makes. A
   short one could be guessed offline by someone in the middle.
 - A handshake must finish within 10 s, a new connection must authenticate
   within 30 s, and unauthenticated connections and data channels are capped.

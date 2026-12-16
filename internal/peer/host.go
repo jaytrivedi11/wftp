@@ -110,6 +110,9 @@ func (h *Host) Run(ctx context.Context) error {
 			backoff = time.Second
 		}
 		log.Warn("signaling connection lost, retrying", "err", err, "in", backoff)
+		if h.cfg.OnStatus != nil {
+			h.cfg.OnStatus(false, err)
+		}
 		select {
 		case <-ctx.Done():
 			h.closeAll()
@@ -134,6 +137,9 @@ func (h *Host) serve(ctx context.Context) error {
 		_ = conn.Close()
 	}()
 	log.Info("registered with signaling server", "id", h.id)
+	if h.cfg.OnStatus != nil {
+		h.cfg.OnStatus(true, nil)
+	}
 
 	for {
 		msg, err := conn.Receive()

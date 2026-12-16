@@ -1,10 +1,15 @@
-.PHONY: build test vet clean signal-linux desktop desktop-test
+.PHONY: install build test vet clean signal-linux desktop desktop-test
 BIN := bin
+VERSION ?= dev
+LDFLAGS := -X main.version=$(VERSION)
+
+# Puts `wftp` in your Go bin folder, so it works from anywhere.
+install:
+	go install -ldflags "$(LDFLAGS)" ./cmd/wftp
 
 build:
 	go build -o $(BIN)/wftp-signal ./cmd/wftp-signal
-	go build -o $(BIN)/wftpd ./cmd/wftpd
-	go build -o $(BIN)/wftp ./cmd/wftp
+	go build -ldflags "$(LDFLAGS)" -o $(BIN)/wftp ./cmd/wftp
 
 test:
 	go test -race ./...

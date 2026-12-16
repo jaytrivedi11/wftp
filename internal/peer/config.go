@@ -38,6 +38,9 @@ type Config struct {
 	HostKey string
 	// RegistrationToken is for claiming a new ID on a restricted server.
 	RegistrationToken string
+	// OnStatus, when set, is told when a host registers with the signaling
+	// server or loses it.
+	OnStatus func(online bool, err error)
 	// Logger is optional.
 	Logger *slog.Logger
 }

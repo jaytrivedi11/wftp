@@ -1,34 +1,121 @@
-// Command wftp is the client side: it connects to a remote host over WebRTC
-// and exposes it as a local SFTP server for the desktop app, Cyberduck, etc.
+// Command wftp shares a folder over WebRTC and connects to shared folders.
 package main
 
 import (
-	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
-	"os/signal"
-	"path/filepath"
 	"strings"
-	"syscall"
-
-	"wftp/internal/auth"
-	"wftp/internal/config"
-	"wftp/internal/gateway"
-	"wftp/internal/peer"
-	"wftp/internal/signaling"
 )
+
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
+
+const usage = `wftp - share a folder and reach it from anywhere over SFTP on WebRTC
+
+On the computer with the files:
+  wftp start [folder]        share a folder in the background (sets up on first run)
+  wftp status                show whether it is running and connected
+  wftp stop                  stop sharing
+  wftp restart               apply changed settings
+  wftp pair                  print the pairing code for the app
+  wftp logs                  show the log
+
+Settings:
+  wftp config                show settings (the secret is hidden)
+  wftp config set KEY VALUE  change one: root, read_only, signal, id, secret,
+                             registration_token, stun
+  wftp edit                  open the settings file in your editor
+
+On the computer you connect from (without the desktop app):
+  wftp connect               local SFTP server for Cyberduck and similar
+
+Other:
+  wftp init [folder]         set up without starting
+  wftp version
+  wftp help
+
+Run "wftp <command> -h" for a command's options.
+`
+
+var commands = map[string]func([]string) error{
+	"init":    cmdInit,
+	"start":   cmdStart,
+	"status":  cmdStatus,
+	"stop":    cmdStop,
+	"restart": cmdRestart,
+	"pair":    cmdPair,
+	"logs":    cmdLogs,
+	"config":  cmdConfig,
+	"edit":    cmdEdit,
+	"connect": cmdConnect,
+}
+
+func main() {
+	args := os.Args[1:]
+	if len(args) == 0 {
+		fmt.Print(usage)
+		return
+	}
+	switch args[0] {
+	case "help", "-h", "--help":
+		fmt.Print(usage)
+		return
+	case "version", "--version":
+		fmt.Println("wftp", version)
+		return
+	}
+	run, ok := commands[args[0]]
+	if !ok {
+		fmt.Fprintf(os.Stderr, "wftp: unknown command %q. Run 'wftp help'.\n", args[0])
+		os.Exit(2)
+	}
+	if err := run(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
+		fmt.Fprintln(os.Stderr, "wftp:", err)
+		os.Exit(1)
+	}
+}
 
 type listFlag []string
 
 func (l *listFlag) String() string     { return strings.Join(*l, ",") }
 func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
 
-func fatalf(format string, a ...any) {
-	fmt.Fprintf(os.Stderr, "wftp: "+format+"\n", a...)
-	os.Exit(2)
+func newFlags(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet("wftp "+name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Options of %s:\n", fs.Name())
+		fs.SetOutput(os.Stderr)
+		fs.PrintDefaults()
+		fs.SetOutput(io.Discard)
+	}
+	return fs
+}
+
+// parse accepts options before and after the plain arguments, and returns the
+// plain arguments, of which there may be at most max.
+func parse(fs *flag.FlagSet, args []string, max int) ([]string, error) {
+	var plain []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if args = fs.Args(); len(args) == 0 {
+			break
+		}
+		plain = append(plain, args[0])
+		args = args[1:]
+	}
+	if len(plain) > max {
+		return nil, fmt.Errorf("unexpected argument %q", plain[max])
+	}
+	return plain, nil
 }
 
 func pick(vals ...string) string {
@@ -38,87 +125,4 @@ func pick(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func main() {
-	var stun listFlag
-	cfgPath := flag.String("config", "", "config file (default ~/.config/wftp/client.toml)")
-	initCfg := flag.Bool("init", false, "write a new config file and exit (use -secret and -host to fill it in)")
-	signalURL := flag.String("signal", "", "signaling server URL (overrides config)")
-	host := flag.String("host", "", "ID of the host to connect to (overrides config)")
-	listen := flag.String("listen", "", "local SFTP listen address (overrides config)")
-	secretFlag := flag.String("secret", "", "shared secret (prefer config file or WFTP_SECRET)")
-	verbose := flag.Bool("v", false, "debug logging")
-	relayOnly := flag.Bool("relay-only", false, "connect only through the TURN relay (to test it)")
-	flag.Var(&stun, "stun", "extra STUN URL (repeatable)")
-	flag.Parse()
-
-	path, err := config.Path(*cfgPath, "client.toml")
-	if err != nil {
-		fatalf("%v", err)
-	}
-	if *initCfg {
-		if err := config.WriteClientTemplate(path, pick(*secretFlag, os.Getenv("WFTP_SECRET")), *host); err != nil {
-			fatalf("%v", err)
-		}
-		fmt.Printf("Wrote %s\nSet 'secret' (same as the host's) and 'host' in it, then run: wftp\n", path)
-		return
-	}
-	cfg, err := config.LoadClient(path)
-	if err != nil {
-		fatalf("%v", err)
-	}
-
-	signalFinal := pick(*signalURL, cfg.Signal, "ws://localhost:8070")
-	hostFinal := pick(*host, cfg.Host)
-	listenFinal := pick(*listen, cfg.Listen, "127.0.0.1:2222")
-	secret := pick(*secretFlag, os.Getenv("WFTP_SECRET"), cfg.Secret)
-	stuns := []string(stun)
-	if len(stuns) == 0 {
-		stuns = cfg.STUN
-	}
-	if hostFinal == "" || secret == "" || secret == config.Placeholder {
-		fatalf("host and secret are required. Run 'wftp -init' to create %s and edit it", path)
-	}
-
-	level := slog.LevelInfo
-	if *verbose {
-		level = slog.LevelDebug
-	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	peerCfg := peer.Config{SignalURL: signalFinal, ICEServers: stuns, FallbackSTUN: peer.DefaultSTUN, RelayOnly: *relayOnly, AccessToken: signaling.AccessToken(secret), Logger: log}
-	client := peer.NewClient(peerCfg, hostFinal,
-		func(s peer.Stream) error { return auth.Client(s, []byte(secret), s.ChannelBinding()) })
-	defer client.Close()
-
-	open := func(ctx context.Context) (io.ReadWriteCloser, error) {
-		s, err := client.OpenStream(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return s, nil
-	}
-
-	dir, _ := config.Dir()
-	gw, err := gateway.Listen(gateway.Config{
-		Listen:      listenFinal,
-		Password:    secret,
-		HostKeyPath: filepath.Join(dir, "gateway_host_key"),
-		Open:        open,
-		Logger:      log,
-	})
-	if err != nil {
-		log.Error("start gateway", "err", err)
-		os.Exit(1)
-	}
-	log.Info("SFTP gateway ready (any username, password = shared secret)",
-		"addr", gw.Addr().String(), "host", hostFinal, "signal", signalFinal)
-	if err := gw.Serve(ctx); err != nil {
-		log.Error("gateway stopped", "err", err)
-		os.Exit(1)
-	}
 }

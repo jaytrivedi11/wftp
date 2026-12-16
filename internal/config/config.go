@@ -22,7 +22,7 @@ const DefaultSignal = "ws://127.0.0.1:8070"
 // Placeholder is the secret value in an un-edited client template.
 const Placeholder = "CHANGE_ME"
 
-// Host is the wftpd configuration (host.toml).
+// Host is the configuration for sharing a folder (host.toml).
 type Host struct {
 	Signal   string   `toml:"signal"`
 	STUN     []string `toml:"stun"`
@@ -79,10 +79,20 @@ func load(path string, v any) error {
 	return nil
 }
 
-// LoadHost reads a host config; a missing file yields the zero value.
+// LoadHost reads a host config; a missing file yields the zero value. Unknown
+// settings are an error: a misspelled read_only must not leave a share writable.
 func LoadHost(path string) (Host, error) {
 	var h Host
-	return h, load(path, &h)
+	meta, err := toml.DecodeFile(path, &h)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return h, nil
+	case err != nil:
+		return h, fmt.Errorf("read config %s: %w", path, err)
+	case len(meta.Undecoded()) > 0:
+		return h, fmt.Errorf("config %s: unknown setting %q", path, meta.Undecoded()[0].String())
+	}
+	return h, nil
 }
 
 // LoadClient reads a client config; a missing file yields the zero value.
@@ -149,7 +159,7 @@ func WriteHostTemplate(path string, h Host) error {
 	if h.Root == "" {
 		h.Root = DefaultRoot()
 	}
-	body := fmt.Sprintf(`# wftpd (host agent) configuration.
+	body := fmt.Sprintf(`# wftp host configuration: the folder this machine shares.
 
 # Signaling server both sides use to find each other.
 signal = %q
