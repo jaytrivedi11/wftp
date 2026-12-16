@@ -120,6 +120,7 @@ fn start_gateway(cfg: &Host, log: Log) -> Result<(Gateway, SocketAddr), String> 
     let mut cmd = Command::new(&bin);
     // Everything is passed explicitly; point -config at a file that does not
     // exist so the command line tool's own settings are not mixed in.
+    cmd.arg("connect");
     cmd.arg("-config").arg(config::config_dir().join("app-gateway.unused"));
     cmd.args(["-signal", &cfg.signal, "-host", &cfg.id, "-listen", "127.0.0.1:0"]);
     for s in &cfg.stun {

@@ -92,7 +92,7 @@ impl Store {
     }
 }
 
-/// Reads a code printed by `wftpd -init` or `wftpd -pair`.
+/// Reads a code printed by `wftp start` or `wftp pair`.
 pub fn parse_pairing(code: &str) -> Result<Host, String> {
     // Terminals often wrap the code, so ignore any whitespace in it.
     let code: String = code.split_whitespace().collect();

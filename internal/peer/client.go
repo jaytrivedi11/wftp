@@ -140,7 +140,11 @@ func (c *Client) connect(ctx context.Context) (*pendingStream, error) {
 
 	clientID := randomID()
 	sigAuth := signaling.Auth{Host: c.hostID, AccessToken: c.cfg.AccessToken}
-	pc, err := c.api.NewPeerConnection(c.cfg.rtcConfig(c.cfg.offeredICE(ctx, clientID, sigAuth)))
+	config, err := c.cfg.sessionConfig(c.cfg.offeredICE(ctx, clientID, sigAuth))
+	if err != nil {
+		return nil, err
+	}
+	pc, err := c.api.NewPeerConnection(config)
 	if err != nil {
 		return nil, err
 	}

@@ -1,4 +1,4 @@
-//! End to end against real `wftp-signal`, `wftpd` and `wftp` programs.
+//! End to end against the real `wftp-signal` and `wftp` programs.
 //! Run `make build` first, then: cargo test -- --ignored
 
 use crate::config;
@@ -55,9 +55,9 @@ fn end_to_end() {
     // Set the host up the way a user does, and pair using the printed code.
     let host_config = tmp.join("host.toml");
     let host_config = host_config.to_str().unwrap();
-    let init = Command::new(bin.join("wftpd"))
-        .args(["-config", host_config, "-init", "-signal", &signal_url, "-name", "Test box"])
-        .args(["-root", share.to_str().unwrap()])
+    let init = Command::new(bin.join("wftp"))
+        .args(["init", "-config", host_config, "-signal", &signal_url, "-name", "Test box"])
+        .arg(share.to_str().unwrap())
         .output()
         .unwrap();
     assert!(init.status.success());
@@ -65,7 +65,7 @@ fn end_to_end() {
     let code = printed.split_whitespace().find(|w| w.starts_with("wftp1:")).unwrap();
     let cfg = config::parse_pairing(code).unwrap();
     assert_eq!((cfg.name.as_str(), cfg.signal.as_str()), ("Test box", signal_url.as_str()));
-    let host = start(&bin.join("wftpd"), &["-config", host_config]);
+    let host = start(&bin.join("wftp"), &["start", "--foreground", "-config", host_config]);
 
     // The host needs a moment to register with the signaling server.
     let mut conn = None;

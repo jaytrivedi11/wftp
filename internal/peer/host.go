@@ -170,7 +170,11 @@ func (h *Host) handleOffer(ctx context.Context, conn *signaling.Conn, msg signal
 	if err := json.Unmarshal(msg.Payload, &offer); err != nil {
 		return fmt.Errorf("bad offer: %w", err)
 	}
-	pc, err := h.api.NewPeerConnection(h.cfg.rtcConfig(h.iceServers(ctx)))
+	config, err := h.cfg.sessionConfig(h.iceServers(ctx))
+	if err != nil {
+		return err
+	}
+	pc, err := h.api.NewPeerConnection(config)
 	if err != nil {
 		return err
 	}

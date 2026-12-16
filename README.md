@@ -149,6 +149,10 @@ deploy/          systemd unit for the signaling server
 
 ## Security notes (v1)
 
+- Every connection uses its own key pair, made when it starts and kept only in
+  memory on each side. Signaling carries the fingerprint of the public
+  certificate; private keys are never sent or saved. Encryption keys are agreed
+  with ECDHE, so recorded traffic cannot be decrypted later.
 - Data channels are DTLS-encrypted, and every stream does a mutual HMAC
   handshake that is bound to the certificates of that connection. A signaling
   server (or anyone tampering with signaling) that puts itself in the middle

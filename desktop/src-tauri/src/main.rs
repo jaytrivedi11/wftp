@@ -27,6 +27,8 @@ struct AppState {
     /// The built-in editor holds unsaved text.
     dirty: AtomicBool,
     quitting: AtomicBool,
+    /// The Quick Look window that is open, if any.
+    viewer: Mutex<Option<std::process::Child>>,
     /// Bumped by every connect and disconnect, so an abandoned attempt that
     /// finishes late is thrown away.
     generation: AtomicU64,
@@ -265,11 +267,19 @@ async fn download(app: AppHandle, remote: String, name: String) -> Result<Option
     .await
 }
 
+/// macOS has no default app for many file types (go.sum, for one), so fall
+/// back to the default text editor.
+fn open_as_text(file: &Path) -> bool {
+    cfg!(target_os = "macos") && Command::new("open").arg("-t").arg(file).status().is_ok_and(|s| s.success())
+}
+
 /// Opens `file` with `editor`, or the system default app when `editor` is empty.
 fn launch_editor(editor: &str, file: &Path) -> Result<(), String> {
     let editor = editor.trim();
     if editor.is_empty() {
-        return open::that_detached(file).map_err(|e| format!("could not open the file: {e}"));
+        return open::that_detached(file)
+            .or_else(|e| if open_as_text(file) { Ok(()) } else { Err(e) })
+            .map_err(|e| format!("could not open the file: {e}. Set an editor in Settings."));
     }
     let mut cmd = if cfg!(target_os = "macos") && (editor.ends_with(".app") || !editor.contains('/')) {
         let mut c = Command::new("open");
@@ -309,6 +319,63 @@ async fn edit_external(app: AppHandle, remote: String, name: String) -> Result<(
         launch_editor(&editor, &local).map_err(OpError::Failed)
     })
     .await
+}
+
+/// Read-only copies for the viewer. Removed when the app starts and quits.
+fn preview_dir() -> PathBuf {
+    config::config_dir().join("previews")
+}
+
+fn close_viewer(state: &AppState) {
+    if let Some(mut child) = lock(&state.viewer).take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Shows `file` without running or changing it.
+fn show(state: &AppState, file: &Path) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        close_viewer(state);
+        let child = Command::new("qlmanage")
+            .arg("-p")
+            .arg(file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("could not start Quick Look: {e}"))?;
+        *lock(&state.viewer) = Some(child);
+        return Ok(());
+    }
+    // Elsewhere the default app is used, which would run a program or script.
+    const VIEWABLE: &[&str] = &[
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "mp4", "mov", "mkv", "webm", "avi", "mp3", "wav", "m4a",
+        "flac", "ogg", "pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "odt", "odp", "ods", "txt",
+    ];
+    let ext = file.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
+    if !VIEWABLE.contains(&ext.as_str()) {
+        return Err("there is no viewer for this type of file".into());
+    }
+    open::that_detached(file).map_err(|e| format!("could not open the file: {e}"))
+}
+
+#[tauri::command]
+async fn preview(app: AppHandle, remote: String, name: String) -> Result<(), OpError> {
+    // The name comes from the host: never let it leave the preview folder.
+    let name = Path::new(&name)
+        .file_name()
+        .ok_or_else(|| OpError::Failed("unusable file name".into()))?
+        .to_owned();
+    let id = std::time::UNIX_EPOCH.elapsed().map(|d| d.as_nanos()).unwrap_or(0);
+    let local = preview_dir().join(id.to_string()).join(name);
+    let target = local.clone();
+    with_conn(app.clone(), move |app, c| {
+        std::fs::create_dir_all(target.parent().unwrap_or(&target)).map_err(|e| OpError::Failed(e.to_string()))?;
+        let mut report = progress(app, format!("Downloading {remote}"));
+        c.download(&remote, &target, &mut report).map(drop)
+    })
+    .await?;
+    blocking(app, move |_, state| show(state, &local).map_err(OpError::Failed)).await
 }
 
 #[tauri::command]
@@ -377,10 +444,11 @@ fn main() {
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             get_hosts, save_host, remove_host, set_editor, parse_pairing, connect, disconnect, list, read_file, save_file, mkdir,
-            rename, delete, pick_file, upload, download, edit_external, resolve_edit, set_dirty,
+            rename, delete, pick_file, upload, download, edit_external, preview, resolve_edit, set_dirty,
             quit
         ])
         .setup(|app| {
+            let _ = std::fs::remove_dir_all(preview_dir());
             let handle = app.handle().clone();
             std::thread::spawn(move || background(handle));
             Ok(())
@@ -409,6 +477,8 @@ fn main() {
         }
         tauri::RunEvent::Exit => {
             let state = app.state::<AppState>();
+            close_viewer(&state);
+            let _ = std::fs::remove_dir_all(preview_dir());
             if let Ok(mut edits) = state.edits.try_lock() {
                 edits.clean_up();
             }

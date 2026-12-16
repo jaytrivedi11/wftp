@@ -203,7 +203,7 @@ async function hostForm(title, host) {
 async function addHost() {
   const code = field('Pairing code', '', 'password');
   const body = [
-    'On the machine you want to reach, run "wftpd -init" (or "wftpd -pair" if it is already set up) and paste the code here.',
+    'On the machine you want to reach, run "wftp start" (or "wftp pair" if it is already set up) and paste the code here.',
     code.wrap,
     'Leave it empty to type the details yourself.',
   ];
@@ -255,12 +255,19 @@ function renderActions() {
   const entry = selectedEntry();
   for (const button of document.querySelectorAll('[data-sel]')) button.disabled = !entry;
   $('edit').textContent = entry?.is_dir ? 'Open' : 'Edit';
-  if (entry?.is_dir) $('quick').disabled = $('download').disabled = true;
+  if (entry?.is_dir) $('preview').disabled = $('quick').disabled = $('download').disabled = true;
 }
 
 function renderRows() {
   const query = $('search').value.trim().toLowerCase();
-  const shown = state.entries.filter((e) => e.name.toLowerCase().includes(query));
+  // Names starting with "." are hidden unless asked for.
+  const visible = $('show-hidden').checked ? state.entries : state.entries.filter((e) => !e.name.startsWith('.'));
+  const shown = visible.filter((e) => e.name.toLowerCase().includes(query));
+  // Never leave an action pointed at a file that is not on screen.
+  if (!shown.some((e) => e.name === state.selected)) {
+    state.selected = null;
+    renderActions();
+  }
   $('rows').replaceChildren(...shown.map((entry) => {
     const row = el('tr', null, { className: entry.name === state.selected ? 'selected' : '' });
     row.append(
@@ -274,11 +281,12 @@ function renderRows() {
       for (const other of $('rows').children) other.classList.toggle('selected', other === row);
       renderActions();
     };
-    row.ondblclick = () => openEntry(entry);
+    row.ondblclick = () => (!entry.is_dir && MEDIA.test(entry.name) ? preview(entry) : openEntry(entry));
     return row;
   }));
   $('nothing').hidden = shown.length > 0;
-  $('nothing').textContent = state.entries.length ? `No files match "${$('search').value.trim()}"` : '(empty folder)';
+  $('nothing').textContent = query ? `No files match "${$('search').value.trim()}"`
+    : state.entries.length ? '(only hidden files)' : '(empty folder)';
 }
 
 function renderCrumbs() {
@@ -387,6 +395,17 @@ async function change(command, args, done) {
     await invoke(command, args);
     await refresh();
     status(done);
+  } catch (e) { fail(e); }
+}
+
+// Double-clicking these shows them; other files open in the editor.
+const MEDIA = /\.(png|jpe?g|gif|webp|bmp|heic|tiff?|svg|mp4|mov|m4v|mkv|webm|avi|mp3|wav|m4a|aac|flac|ogg|pdf)$/i;
+
+async function preview(entry) {
+  status(`Opening ${entry.name}…`);
+  try {
+    await invoke('preview', { remote: join(state.cwd, entry.name), name: entry.name });
+    status(`Previewing ${entry.name}`);
   } catch (e) { fail(e); }
 }
 
@@ -567,6 +586,7 @@ $('upload').onclick = upload;
 $('mkdir').onclick = newFolder;
 $('edit').onclick = () => selectedEntry() && openEntry(selectedEntry());
 $('quick').onclick = quickEdit;
+$('preview').onclick = () => selectedEntry() && preview(selectedEntry());
 $('download').onclick = download;
 $('rename').onclick = renameSelected;
 $('delete').onclick = deleteSelected;
@@ -574,6 +594,11 @@ $('save').onclick = save;
 $('close').onclick = closeEditor;
 $('text').oninput = showDirty;
 $('search').oninput = renderRows;
+$('show-hidden').checked = localStorage.getItem('showHidden') === 'true';
+$('show-hidden').onchange = () => {
+  localStorage.setItem('showHidden', $('show-hidden').checked);
+  renderRows();
+};
 
 function editPath() {
   $('path').value = state.cwd;
