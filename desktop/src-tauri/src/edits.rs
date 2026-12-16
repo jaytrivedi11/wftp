@@ -4,6 +4,7 @@
 
 use crate::session::{Connection, Expect, OpError, Stamp};
 use serde::Serialize;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -43,25 +44,67 @@ impl Edit {
 pub enum EditEvent {
     Uploaded { remote: String },
     Failed { remote: String, message: String },
-    Conflict { remote: String, message: String },
+    Conflict { host: String, remote: String, message: String },
 }
 
 #[derive(Default)]
 pub struct Edits(Vec<Edit>);
 
 impl Edits {
-    /// The local copy of a file that is already being edited.
-    pub fn local_for(&self, host: &str, remote: &str) -> Option<PathBuf> {
-        self.0
-            .iter()
-            .find(|e| e.host == host && e.remote == remote && e.unsynced())
-            .map(|e| e.local.clone())
+    fn position(&self, host: &str, remote: &str) -> Option<usize> {
+        self.0.iter().position(|e| e.host == host && e.remote == remote)
+    }
+
+    /// Returns the local copy to hand to the editor. A file keeps the same
+    /// local path for as long as it is watched, so that saves from an editor
+    /// window opened earlier are still uploaded.
+    pub fn open(
+        &mut self,
+        conn: &Connection,
+        remote: &str,
+        name: &OsStr,
+        root: &Path,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<PathBuf, OpError> {
+        let io = |e: std::io::Error| OpError::Failed(e.to_string());
+        let Some(i) = self.position(&conn.host, remote) else {
+            let id = std::time::UNIX_EPOCH.elapsed().map(|d| d.as_nanos()).unwrap_or(0);
+            let dir = root.join(id.to_string());
+            std::fs::create_dir_all(&dir).map_err(io)?;
+            let local = dir.join(name);
+            let base = conn.download(remote, &local, progress).inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&dir);
+            })?;
+            self.add(&conn.host, remote, local.clone(), base);
+            return Ok(local);
+        };
+        let e = &mut self.0[i];
+        // Keep unsent changes instead of downloading over them.
+        if e.unsynced() {
+            return Ok(e.local.clone());
+        }
+        // Otherwise bring the copy up to date in place.
+        if let Some(dir) = e.local.parent() {
+            std::fs::create_dir_all(dir).map_err(io)?;
+        }
+        let fresh = e.local.with_file_name(".wftp-incoming");
+        let base = conn.download(remote, &fresh, progress)?;
+        // The editor may have saved while we were downloading.
+        if e.unsynced() {
+            let _ = std::fs::remove_file(&fresh);
+            return Ok(e.local.clone());
+        }
+        std::fs::rename(&fresh, &e.local).map_err(io)?;
+        e.synced = version(&e.local).ok_or_else(|| OpError::Failed("the local copy is missing".into()))?;
+        e.base = base;
+        e.seen = None;
+        e.blocked = false;
+        Ok(e.local.clone())
     }
 
     /// Starts watching a freshly downloaded copy.
     pub fn add(&mut self, host: &str, remote: &str, local: PathBuf, base: Stamp) {
         let Some(synced) = version(&local) else { return };
-        // Any older copy of this file has no unsent changes (see local_for).
         self.0.retain(|e| !(e.host == host && e.remote == remote));
         self.0.push(Edit {
             host: host.into(),
@@ -106,7 +149,7 @@ impl Edits {
                 }
                 Err(OpError::Conflict(message)) => {
                     e.blocked = true;
-                    events.push(EditEvent::Conflict { remote, message });
+                    events.push(EditEvent::Conflict { host: e.host.clone(), remote, message });
                 }
                 Err(OpError::Failed(message)) => {
                     // `synced` is unchanged, so this is tried again.
@@ -121,20 +164,33 @@ impl Edits {
     }
 
     /// Answers a conflict. Returns the local copy's path when the user keeps
-    /// the host's version, so they can still recover their changes.
-    pub fn resolve(&mut self, conn: &Connection, remote: &str, overwrite: bool) -> Result<Option<PathBuf>, OpError> {
-        let Some(i) = self.0.iter().position(|e| e.host == conn.host && e.remote == remote) else {
-            return Ok(None);
+    /// the host's version, so they can still recover their changes. If the
+    /// answer cannot be carried out, the user is asked again later.
+    pub fn resolve(
+        &mut self,
+        conn: Option<&Connection>,
+        host: &str,
+        remote: &str,
+        overwrite: bool,
+    ) -> Result<Option<PathBuf>, OpError> {
+        let Some(i) = self.position(host, remote) else {
+            return Err(OpError::Failed(format!("{remote} is no longer being edited")));
         };
         if !overwrite {
             return Ok(Some(self.0.remove(i).local));
         }
         let e = &mut self.0[i];
+        // Unblocked whatever happens: the next upload finds the conflict again.
+        e.blocked = false;
+        e.retry_at = Some(Instant::now() + RETRY);
+        let conn = conn
+            .filter(|c| c.host == host)
+            .ok_or_else(|| OpError::Failed("not connected to the host of this file".into()))?;
         let current = version(&e.local)
             .ok_or_else(|| OpError::Failed("the local copy is missing".into()))?;
         e.base = conn.upload(&e.local, &e.remote, Expect::Any, &mut |_, _| {})?;
         e.synced = current;
-        e.blocked = false;
+        e.retry_at = None;
         Ok(None)
     }
 

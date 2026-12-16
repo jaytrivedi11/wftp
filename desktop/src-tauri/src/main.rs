@@ -297,25 +297,13 @@ async fn edit_external(app: AppHandle, remote: String, name: String) -> Result<(
         let mut edits = lock(&state.edits);
         let mut slot = lock(&state.conn);
         let conn = slot.as_ref().ok_or_else(not_connected)?;
-        // Keep unsent changes instead of downloading over them.
-        let local = match edits.local_for(&conn.host, &remote) {
-            Some(local) => local,
-            None => {
-                let id = std::time::UNIX_EPOCH.elapsed().map(|d| d.as_nanos()).unwrap_or(0);
-                let dir = config::config_dir().join("edits").join(id.to_string());
-                std::fs::create_dir_all(&dir).map_err(|e| OpError::Failed(e.to_string()))?;
-                let local = dir.join(name);
-                let mut report = progress(app, format!("Downloading {remote}"));
-                let stamp = match conn.download(&remote, &local, &mut report) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = std::fs::remove_dir_all(&dir);
-                        drop_if_dead(app, &mut slot);
-                        return Err(e);
-                    }
-                };
-                edits.add(&conn.host, &remote, local.clone(), stamp);
-                local
+        let root = config::config_dir().join("edits");
+        let mut report = progress(app, format!("Downloading {remote}"));
+        let local = match edits.open(conn, &remote, &name, &root, &mut report) {
+            Ok(local) => local,
+            Err(e) => {
+                drop_if_dead(app, &mut slot);
+                return Err(e);
             }
         };
         launch_editor(&editor, &local).map_err(OpError::Failed)
@@ -324,12 +312,11 @@ async fn edit_external(app: AppHandle, remote: String, name: String) -> Result<(
 }
 
 #[tauri::command]
-async fn resolve_edit(app: AppHandle, remote: String, overwrite: bool) -> Result<Option<String>, OpError> {
+async fn resolve_edit(app: AppHandle, host: String, remote: String, overwrite: bool) -> Result<Option<String>, OpError> {
     blocking(app, move |_, state| {
         let mut edits = lock(&state.edits);
         let slot = lock(&state.conn);
-        let conn = slot.as_ref().ok_or_else(not_connected)?;
-        let kept = edits.resolve(conn, &remote, overwrite)?;
+        let kept = edits.resolve(slot.as_ref(), &host, &remote, overwrite)?;
         Ok(kept.map(|p| p.display().to_string()))
     })
     .await

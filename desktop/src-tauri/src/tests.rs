@@ -133,6 +133,22 @@ fn end_to_end() {
     assert!(matches!(edits.tick(&conn)[..], [EditEvent::Uploaded { .. }]));
     assert_eq!(read("e.txt"), "saved in editor");
 
+    // opening it again keeps the path, so an earlier editor window still works
+    let root = tmp.join("edit");
+    let open = |edits: &mut Edits| {
+        edits.open(&conn, "/e.txt", "e.txt".as_ref(), &root, &mut |_, _| {}).unwrap()
+    };
+    std::fs::write(share.join("e.txt"), "newer on host").unwrap();
+    assert_eq!(open(&mut edits), copy);
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "newer on host");
+    assert!(edits.unsynced().is_empty());
+    std::fs::write(&copy, "saved from the first window").unwrap();
+    assert_eq!(open(&mut edits), copy, "unsent changes are not downloaded over");
+    edits.tick(&conn);
+    settle();
+    assert!(matches!(edits.tick(&conn)[..], [EditEvent::Uploaded { .. }]));
+    assert_eq!(read("e.txt"), "saved from the first window");
+
     std::fs::write(share.join("e.txt"), "someone else's change").unwrap();
     std::fs::write(&copy, "my second save").unwrap();
     edits.tick(&conn);
@@ -141,7 +157,16 @@ fn end_to_end() {
     assert_eq!(read("e.txt"), "someone else's change");
     edits.clean_up();
     assert!(copy.exists(), "unsent changes must be kept");
-    edits.resolve(&conn, "/e.txt", true).unwrap();
+    // an answer that cannot be carried out leads to asking again
+    assert!(edits.resolve(None, &conn.host, "/e.txt", true).is_err());
+    std::fs::remove_file(share.join("e.txt")).unwrap();
+    std::fs::create_dir(share.join("e.txt")).unwrap();
+    assert!(edits.resolve(Some(&conn), &conn.host, "/e.txt", true).is_err());
+    std::fs::remove_dir(share.join("e.txt")).unwrap();
+    std::fs::write(share.join("e.txt"), "someone else's change").unwrap();
+    std::thread::sleep(Duration::from_millis(5200));
+    assert!(matches!(edits.tick(&conn)[..], [EditEvent::Conflict { .. }]));
+    edits.resolve(Some(&conn), &conn.host, "/e.txt", true).unwrap();
     assert_eq!(read("e.txt"), "my second save");
 
     // losing the host is noticed, and unsent changes survive

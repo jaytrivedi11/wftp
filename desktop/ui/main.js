@@ -531,7 +531,7 @@ async function closeEditor() {
 
 /* ---------- events ---------- */
 
-async function onEdit({ type, remote, message: text }) {
+async function onEdit({ type, host, remote, message: text }) {
   if (type === 'uploaded') {
     status(`Uploaded changes to ${remote}`);
     if (state.link === 'on' && parentOf(remote) === state.cwd) refresh();
@@ -544,9 +544,11 @@ async function onEdit({ type, remote, message: text }) {
       ok: 'Overwrite', cancel: 'Keep host version', danger: true,
     });
     try {
-      const kept = await invoke('resolve_edit', { remote, overwrite });
+      const kept = await invoke('resolve_edit', { host, remote, overwrite });
       status(kept ? `Host version kept. Your copy is at ${kept}` : `Uploaded changes to ${remote}`);
-    } catch (e) { fail(e); }
+    } catch (e) {
+      status(`Could not upload ${remote}: ${message(e)}. Your copy is kept and you will be asked again.`, true);
+    }
   }
 }
 
