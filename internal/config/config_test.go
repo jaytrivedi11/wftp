@@ -27,7 +27,7 @@ func TestTemplatesRoundTrip(t *testing.T) {
 		t.Fatal("expected refusal to overwrite")
 	}
 	h, err := LoadHost(hp)
-	if err != nil || h.Secret != "s3" || h.Signal != DefaultSignal || h.ID == "" || h.Root == "" {
+	if err != nil || h.Secret != "" || h.Signal != DefaultSignal || h.ID == "" || h.Root == "" {
 		t.Fatalf("host = %+v, %v", h, err)
 	}
 	cp := filepath.Join(dir, "client.toml")

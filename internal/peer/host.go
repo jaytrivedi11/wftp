@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/webrtc/v4"
@@ -60,6 +61,9 @@ type Host struct {
 	mu       sync.Mutex
 	sessions map[string]*session
 
+	// reloading is set when the connection was closed to register again.
+	reloading atomic.Bool
+
 	// Used only by the signaling read loop.
 	offered   []signaling.ICEServer
 	offeredAt time.Time
@@ -68,7 +72,11 @@ type Host struct {
 // iceServers returns the offered servers, refreshed well before the TURN
 // credentials expire.
 func (h *Host) signalAuth() signaling.Auth {
-	return signaling.Auth{HostKey: h.cfg.HostKey, AccessToken: h.cfg.AccessToken, RegistrationToken: h.cfg.RegistrationToken}
+	access := h.cfg.AccessToken
+	if h.cfg.AccessTokens != nil {
+		access = h.cfg.AccessTokens()
+	}
+	return signaling.Auth{HostKey: h.cfg.HostKey, AccessToken: access, RegistrationToken: h.cfg.RegistrationToken}
 }
 
 func (h *Host) iceServers(ctx context.Context) []signaling.ICEServer {
@@ -106,6 +114,9 @@ func (h *Host) Run(ctx context.Context) error {
 			h.closeAll()
 			return ctx.Err()
 		}
+		if h.reloading.Swap(false) {
+			continue // on purpose: no need to wait
+		}
 		if time.Since(start) > 30*time.Second {
 			backoff = time.Second
 		}
@@ -132,8 +143,16 @@ func (h *Host) serve(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close()
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-h.cfg.Reload: // register again with the new tokens
+			h.reloading.Store(true)
+		case <-done:
+			return
+		}
 		_ = conn.Close()
 	}()
 	log.Info("registered with signaling server", "id", h.id)

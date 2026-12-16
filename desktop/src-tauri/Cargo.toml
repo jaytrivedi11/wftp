@@ -10,7 +10,6 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 dirs = "6"
-base64 = "0.22"
 serde_json = "1"
 open = { version = "5", features = ["shellexecute-on-windows"] }
 serde = { version = "1", features = ["derive"] }

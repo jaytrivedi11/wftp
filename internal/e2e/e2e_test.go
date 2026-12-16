@@ -18,15 +18,31 @@ import (
 
 	"wftp/internal/agent"
 	"wftp/internal/auth"
+	"wftp/internal/devices"
 	"wftp/internal/gateway"
 	"wftp/internal/peer"
 	"wftp/internal/signaling"
 )
 
-const secret = "test-secret"
+const (
+	secret   = "test-secret"
+	deviceID = "0123456789abcdef"
+)
+
+// allow writes a device list holding the test device.
+func allow(t *testing.T, path string, change func(*devices.Device)) {
+	t.Helper()
+	d := devices.Device{ID: deviceID, Name: "test", Secret: secret, Key: auth.Key(secret, "")}
+	if change != nil {
+		change(&d)
+	}
+	if err := devices.Save(path, []devices.Device{d}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func clientAuth(secret string) peer.Authenticator {
-	return func(s peer.Stream) error { return auth.Client(s, []byte(secret), s.ChannelBinding()) }
+	return func(s peer.Stream) error { return auth.Client(s, deviceID, []byte(secret), s.ChannelBinding()) }
 }
 
 func startStack(t *testing.T, secretForClient string) (*sftp.Client, string) {
@@ -49,11 +65,13 @@ func tryStack(t *testing.T, secretForClient string) (*sftp.Client, string, error
 	wsURL := "ws" + strings.TrimPrefix(sig.URL, "http")
 
 	share := t.TempDir()
+	list := filepath.Join(t.TempDir(), "devices.json")
+	allow(t, list, nil)
 	go agent.Run(ctx, agent.Config{
-		Peer:   peer.Config{SignalURL: wsURL, Logger: log},
-		ID:     "testhost",
-		Secret: secret,
-		Root:   share,
+		Peer:    peer.Config{SignalURL: wsURL, Logger: log},
+		ID:      "testhost",
+		Devices: list,
+		Root:    share,
 	})
 	time.Sleep(300 * time.Millisecond) // let the host register
 

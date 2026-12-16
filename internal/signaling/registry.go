@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -17,6 +18,9 @@ const maxHosts = 10000
 
 // minToken rejects credentials too short to be one of ours.
 const minToken = 32
+
+// maxAccess bounds the access tokens of one host.
+const maxAccess = 64
 
 var (
 	errBadCredentials = errors.New("missing or malformed credentials")
@@ -67,13 +71,21 @@ func openRegistry(path string) (*registry, error) {
 // The owner may change the access token. mayCreate is false when the caller
 // lacks the registration token.
 func (r *registry) claim(id, ownerKey, access string, mayCreate bool) error {
-	if len(ownerKey) < minToken || len(access) < minToken {
+	// access is one token per device, separated by commas.
+	var hashes []string
+	for _, token := range strings.Split(access, ",") {
+		if len(token) < minToken {
+			return errBadCredentials
+		}
+		hashes = append(hashes, hash(token))
+	}
+	if len(ownerKey) < minToken || len(hashes) > maxAccess {
 		return errBadCredentials
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	old, exists := r.hosts[id]
-	next := record{Owner: hash(ownerKey), Access: hash(access)}
+	next := record{Owner: hash(ownerKey), Access: strings.Join(hashes, ",")}
 	switch {
 	case exists && !same(old.Owner, next.Owner):
 		return errNotOwner
@@ -107,7 +119,14 @@ func (r *registry) allows(id, access string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	rec, ok := r.hosts[id]
-	return ok && same(rec.Access, hash(access))
+	if !ok {
+		return false
+	}
+	want, found := hash(access), false
+	for _, h := range strings.Split(rec.Access, ",") {
+		found = same(h, want) || found
+	}
+	return found
 }
 
 // save writes the file aside and swaps it in. r.mu must be held.

@@ -18,6 +18,7 @@ const state = {
   selected: null,
   editor: null, // { host, path, stamp, saved, crlf }
   attempt: 0, // bumped to abandon pending reconnects
+  passwords: new Map(), // kept only while the app runs, to reconnect
 };
 
 /* ---------- helpers ---------- */
@@ -82,7 +83,8 @@ function ask({ title, body = [], ok = 'OK', cancel = 'Cancel', danger = false })
     const dialog = $('dialog');
     $('dialog-title').textContent = title;
     $('dialog-body').replaceChildren(...body.map((b) => (typeof b === 'string' ? el('p', b) : b)));
-    $('dialog-ok').textContent = ok;
+    $('dialog-ok').textContent = ok ?? '';
+    $('dialog-ok').hidden = ok === null;
     $('dialog-ok').className = danger ? 'danger' : 'primary';
     $('dialog-cancel').textContent = cancel;
     dialog.returnValue = 'cancel';
@@ -176,20 +178,21 @@ function renderConnect() {
 async function switchTo(key) {
   if (state.link !== 'off' && state.active === key) return;
   if (state.editor && !(await closeEditor())) return;
+  state.passwords.delete(key); // ask again, in case it changed
   await connect(key);
 }
 
-/** Form for one host. `host.key` is empty for a new one. */
-async function hostForm(title, host) {
-  const name = field('Name', host.name ?? '');
-  const id = field('Host ID', host.id ?? '');
-  const secret = field('Shared secret', host.secret ?? '', 'password');
+/** Settings of a saved host. */
+async function hostForm(host) {
+  const name = field('Name', host.name);
   const signal = field('Signaling server', host.signal || state.defaultSignal);
-  if (!(await ask({ title, body: [name.wrap, id.wrap, secret.wrap, signal.wrap], ok: 'Save' }))) return;
+  const needs = el('input', null, { type: 'checkbox', checked: !!host.password_required });
+  const password = el('label', null, { className: 'check' });
+  password.append(needs, 'Ask for a password when connecting');
+  if (!(await ask({ title: 'Edit host', body: [name.wrap, signal.wrap, password], ok: 'Save' }))) return;
   try {
     const [key, list] = await invoke('save_host', { host: {
-      key: host.key ?? '', name: name.input.value, id: id.input.value,
-      secret: secret.input.value, signal: signal.input.value, stun: host.stun ?? [],
+      ...host, name: name.input.value, signal: signal.input.value, password_required: needs.checked,
     } });
     state.chosen = key;
     applyList(list);
@@ -200,20 +203,59 @@ async function hostForm(title, host) {
   }
 }
 
+/** Shows a changing code until the owner of the host accepts this device. */
 async function addHost() {
-  const code = field('Pairing code', '', 'password');
-  const body = [
-    'On the machine you want to reach, run "wftp start" (or "wftp pair" if it is already set up) and paste the code here.',
-    code.wrap,
-    'Leave it empty to type the details yourself.',
-  ];
-  if (!(await ask({ title: 'Add host', body, ok: 'Continue' }))) return;
-  let host = { key: '' };
-  if (code.input.value.trim()) {
-    try { host = await invoke('parse_pairing', { code: code.input.value }); } catch (e) { return fail(e); }
-  }
-  // Show what will be saved, including which signaling server it uses.
-  await hostForm('Add host', host);
+  const signal = field('Signaling server (the same one the host uses)', state.defaultSignal);
+  if (!(await ask({ title: 'Add host', body: [signal.wrap], ok: 'Show code' }))) return;
+
+  const code = el('p', '…', { id: 'pair-code' });
+  const left = el('p', '', { id: 'pair-left', className: 'muted' });
+  const copy = el('button', 'Copy', { type: 'button', id: 'pair-copy', disabled: true });
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      copy.textContent = 'Copied';
+    } catch {
+      copy.textContent = 'Could not copy; select the text';
+    }
+  };
+  let until = 0;
+  const timer = setInterval(() => {
+    if (until) left.textContent = `New code in ${Math.max(0, Math.round((until - Date.now()) / 1000))}s`;
+  }, 500);
+  const stop = await listen('pair-code', ({ payload: [text, seconds] }) => {
+    code.textContent = `wftp add ${text}`;
+    copy.disabled = false;
+    copy.textContent = 'Copy'; // what was copied before has expired
+    until = Date.now() + seconds * 1000;
+  });
+  const closed = ask({
+    title: 'Add this device',
+    body: ['On the computer you want to reach, run:', code, copy, left],
+    ok: null,
+  });
+  let done = false;
+  let host = null;
+  let failure = null;
+  invoke('add_device', { signal: signal.input.value })
+    .then((h) => { host = h; })
+    .catch((e) => { failure = e; })
+    .finally(() => {
+      done = true;
+      if (code.isConnected && $('dialog').open) $('dialog').close('ok');
+    });
+  await closed;
+  clearInterval(timer);
+  stop();
+  if (!done) return invoke('cancel_add');
+  if (failure) return fail(failure);
+  if (!host) return;
+  try {
+    const [key, list] = await invoke('save_host', { host: { ...host, key: '' } });
+    state.chosen = key;
+    applyList(list);
+    status(`Added ${host.name}. Click Connect.`);
+  } catch (e) { fail(e); }
 }
 
 async function removeHost() {
@@ -309,6 +351,12 @@ function renderCrumbs() {
 
 async function connect(key) {
   if (!findHost(key)) return false;
+  let password = state.passwords.get(key) ?? '';
+  if (findHost(key).password_required && !password) {
+    const input = field(`Password for ${findHost(key).name}`, '', 'password');
+    if (!(await ask({ title: 'Password', body: [input.wrap], ok: 'Connect' }))) return false;
+    password = input.input.value;
+  }
   const attempt = ++state.attempt;
   if (key !== state.active) {
     state.cwd = '/';
@@ -322,8 +370,9 @@ async function connect(key) {
   status(`Connecting to ${findHost(key).name}…`);
   render();
   try {
-    const host = await invoke('connect', { key });
+    const host = await invoke('connect', { key, password });
     if (attempt !== state.attempt) return false; // the backend discards it
+    state.passwords.set(key, password);
     state.host = host;
     state.link = 'on';
     status('Connected.');
@@ -577,7 +626,7 @@ $('connect').onclick = () => {
 };
 $('settings').onclick = openSettings;
 $('add-host').onclick = addHost;
-$('edit-host').onclick = () => findHost(state.chosen) && hostForm('Edit host', findHost(state.chosen));
+$('edit-host').onclick = () => findHost(state.chosen) && hostForm(findHost(state.chosen));
 $('remove-host').onclick = removeHost;
 $('log-toggle').onclick = () => { $('log').hidden = !$('log').hidden; };
 $('back').onclick = () => navigate(parentOf(state.cwd));

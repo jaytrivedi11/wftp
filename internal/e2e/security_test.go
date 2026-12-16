@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -34,7 +35,9 @@ func trustAnyone(peer.Stream) error { return nil }
 // copies bytes between them. Neither side may accept the other.
 func TestRelayAttackFails(t *testing.T) {
 	ctx, cfg := signalServer(t)
-	go agent.Run(ctx, agent.Config{Peer: cfg, ID: "real", Secret: secret, Root: t.TempDir()})
+	list := filepath.Join(t.TempDir(), "devices.json")
+	allow(t, list, nil)
+	go agent.Run(ctx, agent.Config{Peer: cfg, ID: "real", Devices: list, Root: t.TempDir()})
 
 	upstream := peer.NewClient(cfg, "real", trustAnyone)
 	t.Cleanup(func() { upstream.Close() })

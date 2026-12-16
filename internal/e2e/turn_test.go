@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -55,7 +56,9 @@ func relayStack(t *testing.T, signalSecret string) error {
 	t.Cleanup(cancel)
 
 	cfg := peer.Config{SignalURL: "ws" + strings.TrimPrefix(web.URL, "http"), Logger: log, AccessToken: signaling.AccessToken(secret)}
-	go agent.Run(ctx, agent.Config{Peer: cfg, ID: "h", Secret: secret, Root: t.TempDir()})
+	list := filepath.Join(t.TempDir(), "devices.json")
+	allow(t, list, nil)
+	go agent.Run(ctx, agent.Config{Peer: cfg, ID: "h", Devices: list, Root: t.TempDir()})
 	time.Sleep(300 * time.Millisecond)
 
 	cfg.RelayOnly = true

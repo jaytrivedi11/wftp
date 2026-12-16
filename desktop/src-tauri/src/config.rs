@@ -1,12 +1,9 @@
-//! The app's saved hosts (`hosts.toml`) and pairing codes.
+//! The app's saved hosts (`hosts.toml`).
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_SIGNAL: &str = "ws://127.0.0.1:8070";
-const PAIRING_PREFIX: &str = "wftp1:";
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
@@ -19,6 +16,9 @@ pub struct Host {
     /// ID the host registered with the signaling server.
     pub id: String,
     pub secret: String,
+    /// This device's ID on that host.
+    pub device: String,
+    pub password_required: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stun: Vec<String>,
 }
@@ -92,24 +92,6 @@ impl Store {
     }
 }
 
-/// Reads a code printed by `wftp start` or `wftp pair`.
-pub fn parse_pairing(code: &str) -> Result<Host, String> {
-    // Terminals often wrap the code, so ignore any whitespace in it.
-    let code: String = code.split_whitespace().collect();
-    let body = code
-        .strip_prefix(PAIRING_PREFIX)
-        .ok_or("That is not a wftp pairing code (it starts with wftp1:).")?;
-    let damaged = "The pairing code is damaged or incomplete.";
-    let bytes = URL_SAFE_NO_PAD.decode(body).map_err(|_| damaged)?;
-    let mut host: Host = serde_json::from_slice(&bytes).map_err(|_| damaged)?;
-    if host.signal.is_empty() {
-        return Err(damaged.into());
-    }
-    host.key.clear();
-    host.tidy().map_err(|_| damaged)?;
-    Ok(host)
-}
-
 /// Mirrors the Go side: `$XDG_CONFIG_HOME/wftp` or `~/.config/wftp`
 /// (`%AppData%\\wftp` on Windows).
 pub fn config_dir() -> PathBuf {
@@ -148,6 +130,8 @@ struct OldClient {
     signal: String,
     secret: String,
     host: String,
+    device: String,
+    password_required: bool,
     stun: Vec<String>,
     editor: String,
 }
@@ -166,6 +150,8 @@ fn load_from(dir: &Path) -> Result<Store, String> {
             secret: old.secret,
             signal: old.signal,
             stun: old.stun,
+            device: old.device,
+            password_required: old.password_required,
             ..Default::default()
         };
         if host.tidy().is_ok() {
@@ -239,12 +225,5 @@ mod tests {
         save_to(&dir, &store).unwrap();
         assert!(load_from(&dir).unwrap().hosts.is_empty());
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn rejects_bad_pairing_codes() {
-        for code in ["", "hello", "wftp1:", "wftp1:!!!", "wftp1:e30"] {
-            assert!(parse_pairing(code).is_err(), "{code}");
-        }
     }
 }

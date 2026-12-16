@@ -33,6 +33,10 @@ type Config struct {
 	// AccessToken (signaling.AccessToken of the shared secret) lets clients
 	// reach a host through signaling. Hosts and clients both set it.
 	AccessToken string
+	// AccessTokens, when set, replaces AccessToken for a host: one token per
+	// device, separated by commas. Signal Reload after it changes.
+	AccessTokens func() string
+	Reload       <-chan struct{}
 	// HostKey proves a host owns its ID. Empty uses a temporary key, so the
 	// ID cannot be reclaimed after a restart.
 	HostKey string

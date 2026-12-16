@@ -84,3 +84,7 @@ dialog p { margin: 0 0 10px; overflow-wrap: anywhere; white-space: pre-wrap; }
 menu { display: flex; justify-content: flex-end; gap: 8px; margin: 16px 0 0; padding: 0; }
 
 .check { display: flex; align-items: center; gap: 4px; margin-left: auto; white-space: nowrap; }
+dialog label.check { display: flex; margin-left: 0; }
+dialog label.check input { display: inline; width: auto; margin: 0; }
+#pair-code { font: 600 20px ui-monospace, monospace; user-select: all; text-align: center; }
+#pair-copy { display: block; margin: 0 auto 10px; }

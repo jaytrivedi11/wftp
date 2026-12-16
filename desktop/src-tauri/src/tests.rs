@@ -1,7 +1,6 @@
 //! End to end against the real `wftp-signal` and `wftp` programs.
 //! Run `make build` first, then: cargo test -- --ignored
 
-use crate::config;
 use crate::edits::{EditEvent, Edits};
 use crate::session::{self, Expect, OpError};
 use std::path::Path;
@@ -52,25 +51,42 @@ fn end_to_end() {
     let _signal = start(&bin.join("wftp-signal"), &["-addr", &signal_addr]);
     wait_until(|| std::net::TcpStream::connect(&signal_addr).is_ok());
 
-    // Set the host up the way a user does, and pair using the printed code.
+    // Set the host up the way a user does.
     let host_config = tmp.join("host.toml");
     let host_config = host_config.to_str().unwrap();
     let init = Command::new(bin.join("wftp"))
-        .args(["init", "-config", host_config, "-signal", &signal_url, "-name", "Test box"])
+        .args(["init", "-config", host_config, "-signal", &signal_url])
         .arg(share.to_str().unwrap())
         .output()
         .unwrap();
     assert!(init.status.success());
-    let printed = String::from_utf8(init.stdout).unwrap();
-    let code = printed.split_whitespace().find(|w| w.starts_with("wftp1:")).unwrap();
-    let cfg = config::parse_pairing(code).unwrap();
-    assert_eq!((cfg.name.as_str(), cfg.signal.as_str()), ("Test box", signal_url.as_str()));
     let host = start(&bin.join("wftp"), &["start", "--foreground", "-config", host_config]);
+
+    // Add this device: it shows a code, and the owner of the host types it in.
+    // SAFETY: as above.
+    unsafe { std::env::set_var("WFTP_BIN", bin.join("wftp")) };
+    let mut adding = None;
+    let cfg = session::add_device(
+        &signal_url,
+        |child| adding = Some(Proc(child)),
+        |code, _| {
+            let wftp = bin.join("wftp");
+            let config = host_config.to_string();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                let added = Command::new(wftp).args(["add", &code, "-config", &config, "-name", "Test box"]).status().unwrap();
+                assert!(added.success());
+            });
+        },
+    )
+    .unwrap();
+    assert_eq!(cfg.signal, signal_url);
+    assert!(!cfg.password_required && !cfg.device.is_empty());
 
     // The host needs a moment to register with the signaling server.
     let mut conn = None;
     wait_until(|| {
-        conn = session::connect(&cfg, Arc::new(|l| eprintln!("{l}"))).ok();
+        conn = session::connect(&cfg, "", Arc::new(|l| eprintln!("{l}"))).ok();
         conn.is_some()
     });
     let conn = conn.unwrap();

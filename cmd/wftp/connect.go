@@ -18,10 +18,12 @@ import (
 )
 
 // runGateway serves local SFTP and forwards it to the host, until ctx ends.
-func runGateway(ctx context.Context, c config.Client, relayOnly bool, log *slog.Logger, ready func()) error {
+func runGateway(ctx context.Context, c config.Client, password string, relayOnly bool, log *slog.Logger, ready func()) error {
 	peerCfg := peer.Config{SignalURL: c.Signal, ICEServers: c.STUN, FallbackSTUN: peer.DefaultSTUN, RelayOnly: relayOnly, AccessToken: signaling.AccessToken(c.Secret), Logger: log}
 	client := peer.NewClient(peerCfg, c.Host,
-		func(s peer.Stream) error { return auth.Client(s, []byte(c.Secret), s.ChannelBinding()) })
+		func(s peer.Stream) error {
+			return auth.Client(s, c.Device, auth.Key(c.Secret, password), s.ChannelBinding())
+		})
 	defer client.Close()
 
 	open := func(ctx context.Context) (io.ReadWriteCloser, error) {
@@ -44,7 +46,7 @@ func runGateway(ctx context.Context, c config.Client, relayOnly bool, log *slog.
 		return fmt.Errorf("start gateway: %w", err)
 	}
 	// The desktop app reads the address from this line.
-	log.Info("SFTP gateway ready (any username, password = shared secret)",
+	log.Info("SFTP gateway ready (any username, password = device secret)",
 		"addr", gw.Addr().String(), "host", c.Host, "signal", c.Signal)
 	if ready != nil {
 		ready()
@@ -66,6 +68,7 @@ func cmdConnect(args []string) error {
 	listen := fs.String("listen", "", "local SFTP listen address (overrides config)")
 	secretFlag := fs.String("secret", "", "shared secret (prefer config file or WFTP_SECRET)")
 	verbose := fs.Bool("v", false, "debug logging")
+	device := fs.String("device", "", "this device's ID on the host (or WFTP_DEVICE)")
 	relayOnly := fs.Bool("relay-only", false, "connect only through the TURN relay (to test it)")
 	fs.Var(&stun, "stun", "extra STUN URL (repeatable)")
 	if _, err := parse(fs, args, 0); err != nil {
@@ -84,11 +87,12 @@ func cmdConnect(args []string) error {
 	c.Host = pick(*host, c.Host)
 	c.Listen = pick(*listen, c.Listen, defaultListen)
 	c.Secret = pick(*secretFlag, os.Getenv("WFTP_SECRET"), c.Secret)
+	c.Device = pick(*device, os.Getenv("WFTP_DEVICE"), c.Device)
 	if len(stun) > 0 {
 		c.STUN = stun
 	}
-	if c.Host == "" || c.Secret == "" || c.Secret == config.Placeholder {
-		return fmt.Errorf("host and secret are required. Run 'wftp client setup'")
+	if c.Host == "" || c.Device == "" || c.Secret == "" || c.Secret == config.Placeholder {
+		return fmt.Errorf("this device has not been added to a host. Run 'wftp client add'")
 	}
 
 	level := slog.LevelInfo
@@ -98,5 +102,5 @@ func cmdConnect(args []string) error {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runGateway(ctx, c, *relayOnly, log, nil)
+	return runGateway(ctx, c, os.Getenv("WFTP_PASSWORD"), *relayOnly, log, nil)
 }

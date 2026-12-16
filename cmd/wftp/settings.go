@@ -31,22 +31,23 @@ var roles map[string]role
 func init() {
 	roles = map[string]role{
 		"host": {
-			keys:  []string{"root", "read_only", "signal", "id", "secret", "registration_token", "stun"},
+			keys:  []string{"root", "read_only", "signal", "id", "registration_token", "stun"},
 			check: func(s service) error { _, err := loadHost(s); return err },
 			show: func(s service) ([][2]string, error) {
 				h, err := loadHost(s)
 				return [][2]string{{"root", h.Root}, {"read_only", strconv.FormatBool(h.ReadOnly)}, {"signal", h.Signal}, {"id", h.ID},
-					{"secret", hidden(h.Secret)}, {"registration_token", hidden(h.RegistrationToken)}, {"stun", strings.Join(h.STUN, ",")}}, err
+					{"registration_token", hidden(h.RegistrationToken)}, {"stun", strings.Join(h.STUN, ",")}}, err
 			},
 		},
 		"client": {
-			keys:   []string{"port", "listen", "signal", "host", "secret", "stun"},
+			keys:   []string{"port", "listen", "signal", "host", "secret", "device", "password_required", "stun"},
 			create: createClient,
 			check:  func(s service) error { _, err := loadClient(s); return err },
 			show: func(s service) ([][2]string, error) {
 				c, err := config.LoadClient(s.config)
 				return [][2]string{{"listen", pick(c.Listen, defaultListen)}, {"signal", c.Signal}, {"host", c.Host},
-					{"secret", hidden(c.Secret)}, {"stun", strings.Join(c.STUN, ",")}}, err
+					{"secret", hidden(c.Secret)}, {"device", c.Device},
+					{"password_required", strconv.FormatBool(c.PasswordRequired)}, {"stun", strings.Join(c.STUN, ",")}}, err
 			},
 		},
 		"server": {
@@ -83,10 +84,10 @@ func tomlValue(key, value string) (string, error) {
 			return "", errors.New("port must be a number from 1 to 65535")
 		}
 		return strconv.Itoa(n), nil
-	case "read_only":
+	case "read_only", "password_required":
 		on, err := strconv.ParseBool(value)
 		if err != nil {
-			return "", errors.New("read_only must be true or false")
+			return "", fmt.Errorf("%s must be true or false", key)
 		}
 		return strconv.FormatBool(on), nil
 	case "stun":
@@ -101,7 +102,7 @@ func tomlValue(key, value string) (string, error) {
 		if !strings.HasPrefix(value, "ws://") && !strings.HasPrefix(value, "wss://") {
 			return "", errors.New("signal must start with ws:// or wss://")
 		}
-	case "root", "id", "secret":
+	case "root", "id", "secret", "device":
 		if value == "" {
 			return "", fmt.Errorf("%s cannot be empty", key)
 		}

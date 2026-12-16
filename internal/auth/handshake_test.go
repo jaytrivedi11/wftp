@@ -14,18 +14,24 @@ var (
 	bindingB = bytes.Repeat([]byte{2}, BindingLen)
 )
 
+const testID = "0123456789abcdef"
+
+func only(key string) func(string) ([]byte, bool) {
+	return func(id string) ([]byte, bool) { return []byte(key), id == testID }
+}
+
 func run(t *testing.T, hostSecret, clientSecret string, hostBinding, clientBinding []byte) (srvErr, cliErr error) {
 	t.Helper()
 	a, b := net.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		err := Server(a, []byte(hostSecret), hostBinding)
+		_, err := Server(a, only(hostSecret), hostBinding)
 		if err != nil {
 			a.Close() // like the real host: close on failure
 		}
 		done <- err
 	}()
-	cliErr = Client(b, []byte(clientSecret), clientBinding)
+	cliErr = Client(b, testID, []byte(clientSecret), clientBinding)
 	srvErr = <-done
 	a.Close()
 	b.Close()
@@ -57,7 +63,7 @@ func TestHandshakeNeedsBinding(t *testing.T) {
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
-	if Server(a, []byte("s"), nil) == nil || Client(b, []byte("s"), nil) == nil {
+	if _, err := Server(a, only("s"), nil); err == nil || Client(b, testID, []byte("s"), nil) == nil {
 		t.Fatal("ran without a channel binding")
 	}
 }
@@ -73,7 +79,7 @@ func TestHandshakeTimesOut(t *testing.T) {
 	go func() { // read the nonce, then stay silent
 		_, _ = b.Read(make([]byte, 64))
 	}()
-	if err := Server(a, []byte("s"), bindingA); !errors.Is(err, os.ErrDeadlineExceeded) {
+	if _, err := Server(a, only("s"), bindingA); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("server = %v", err)
 	}
 }

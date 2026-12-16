@@ -9,11 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 
 	"wftp/internal/agent"
 	"wftp/internal/config"
-	"wftp/internal/pairing"
 	"wftp/internal/peer"
 	"wftp/internal/signaling"
 )
@@ -48,7 +46,7 @@ func prepare(fs *flag.FlagSet, o setupFlags, folder string) (service, bool, erro
 	}
 	_, err = os.Stat(f.config)
 	if errors.Is(err, os.ErrNotExist) {
-		h := config.Host{Secret: config.NewSecret(), Signal: *o.signal, ID: *o.id, ReadOnly: *o.readOnly, Root: folder, RegistrationToken: *o.token}
+		h := config.Host{Signal: *o.signal, ID: *o.id, ReadOnly: *o.readOnly, Root: folder, RegistrationToken: *o.token}
 		if h.Root == "" {
 			h.Root = config.DefaultRoot()
 		}
@@ -95,11 +93,8 @@ func loadHost(f service) (config.Host, error) {
 	if err != nil {
 		return h, err
 	}
-	h.Secret = pick(os.Getenv("WFTP_SECRET"), h.Secret)
 	h.Signal = pick(h.Signal, config.DefaultSignal)
 	switch {
-	case h.Secret == "":
-		return h, fmt.Errorf("no secret in %s", f.config)
 	case h.ID == "":
 		return h, fmt.Errorf("no id in %s", f.config)
 	case h.Root == "":
@@ -108,19 +103,11 @@ func loadHost(f service) (config.Host, error) {
 	return h, nil
 }
 
-func printPairing(h config.Host, name string) {
-	if name == "" {
-		host, _ := os.Hostname()
-		name = strings.TrimSuffix(host, ".local")
-	}
-	code := pairing.Encode(pairing.Info{Name: name, Signal: h.Signal, ID: h.ID, Secret: h.Secret, STUN: h.STUN})
-	fmt.Printf("Pairing code (in the app: Add host, then paste):\n\n  %s\n\nIt contains the secret, so share it only with devices you trust.\n", code)
-}
+const addHint = "To let a device connect, run 'wftp client add' on it (or Add host in the app),\nthen here: wftp add CODE"
 
 func cmdInit(args []string) error {
 	fs := newFlags("init")
 	o := addSetupFlags(fs)
-	name := fs.String("name", "", "name shown in the app")
 	plain, err := parse(fs, args, 1)
 	if err != nil {
 		return err
@@ -136,27 +123,7 @@ func cmdInit(args []string) error {
 	if created {
 		fmt.Println("Wrote", f.config)
 	}
-	fmt.Printf("Folder to share: %s\n\n", h.Root)
-	printPairing(h, *name)
-	return nil
-}
-
-func cmdPair(args []string) error {
-	fs := newFlags("pair")
-	cfg := fs.String("config", "", "config file")
-	name := fs.String("name", "", "name shown in the app")
-	if _, err := parse(fs, args, 0); err != nil {
-		return err
-	}
-	f, err := serviceFor("host", *cfg)
-	if err != nil {
-		return err
-	}
-	h, err := loadHost(f)
-	if err != nil {
-		return err
-	}
-	printPairing(h, *name)
+	fmt.Printf("Folder to share: %s\n\n%s\n", h.Root, addHint)
 	return nil
 }
 
@@ -193,8 +160,7 @@ func cmdStart(args []string) error {
 		return err
 	}
 	if created {
-		fmt.Println()
-		printPairing(h, "")
+		fmt.Printf("\n%s\n", addHint)
 	}
 	return nil
 }
@@ -203,9 +169,6 @@ func cmdStart(args []string) error {
 func serveHost(f service, h config.Host, verbose bool) error {
 	details := [][2]string{{"Folder", h.Root}, {"Writes", strconv.FormatBool(!h.ReadOnly)}, {"Host ID", h.ID}, {"Server", h.Signal}}
 	return foreground(f, details, verbose, func(ctx context.Context, log *slog.Logger, report func(bool, error)) error {
-		if len(h.Secret) < 16 {
-			log.Warn("the secret is short and could be guessed; use a random one of 16 characters or more")
-		}
 		hostKey, err := config.LoadOrCreateKey(filepath.Join(filepath.Dir(f.config), "signal_key"), signaling.NewKey)
 		if err != nil {
 			return fmt.Errorf("host key: %w", err)
@@ -215,7 +178,7 @@ func serveHost(f service, h config.Host, verbose bool) error {
 			Peer: peer.Config{SignalURL: h.Signal, ICEServers: h.STUN, FallbackSTUN: peer.DefaultSTUN, HostKey: hostKey,
 				RegistrationToken: pick(os.Getenv("WFTP_REGISTRATION_TOKEN"), h.RegistrationToken), OnStatus: report, Logger: log},
 			ID:       h.ID,
-			Secret:   h.Secret,
+			Devices:  devicesPath(f),
 			Root:     h.Root,
 			ReadOnly: h.ReadOnly,
 		})

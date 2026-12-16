@@ -1,22 +1,23 @@
 package pairing
 
-import (
-	"reflect"
-	"testing"
-)
+import "testing"
 
-func TestRoundTrip(t *testing.T) {
-	want := Info{Name: "Office Mac", Signal: "wss://s.example", ID: "mac-1a2b", Secret: "s3", STUN: []string{"stun:x:1"}}
-	got, err := Decode("  " + Encode(want) + "\n")
-	if err != nil || !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %+v, %v", got, err)
+func TestCodes(t *testing.T) {
+	seen := map[string]bool{}
+	for range 100 {
+		c := NewCode()
+		if _, _, err := split(c); err != nil || seen[c] {
+			t.Fatal(c, err)
+		}
+		seen[c] = true
 	}
-}
-
-func TestRejectsBadCodes(t *testing.T) {
-	for _, code := range []string{"", "hello", Prefix, Prefix + "!!!", Encode(Info{ID: "only-id"})} {
-		if _, err := Decode(code); err == nil {
-			t.Errorf("accepted %q", code)
+	room, pw, err := split(" kf7q m2xd ")
+	if err != nil || room != "KF7Q" || pw != "M2XD" {
+		t.Fatal(room, pw, err)
+	}
+	for _, bad := range []string{"", "KF7Q", "KF7Q-M2X0", "KF7Q-M2XDD"} {
+		if _, _, err := split(bad); err == nil {
+			t.Error("accepted", bad)
 		}
 	}
 }

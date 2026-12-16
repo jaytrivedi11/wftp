@@ -284,6 +284,11 @@ func control(role, name string, args []string) error {
 		if err := roles[role].check(s); err != nil {
 			return err
 		}
+		if role == "client" {
+			if c, err := loadClient(s); err == nil && c.PasswordRequired {
+				return errors.New("this client needs its password: use 'wftp client stop', then 'wftp client start'")
+			}
+		}
 		if _, err := stopService(s); err != nil {
 			return err
 		}

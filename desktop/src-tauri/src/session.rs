@@ -110,9 +110,55 @@ pub fn find_gateway() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// Runs `wftp client add`, which shows a new code every minute until a host
+/// accepts one. `started` receives the process so that it can be cancelled.
+pub fn add_device(
+    signal: &str,
+    started: impl FnOnce(Child),
+    mut show: impl FnMut(String, u64),
+) -> Result<Host, String> {
+    #[derive(Deserialize)]
+    struct Line {
+        code: Option<String>,
+        seconds: Option<u64>,
+        host: Option<Host>,
+    }
+    let bin = find_gateway().ok_or("could not find the 'wftp' program")?;
+    let mut cmd = Command::new(bin);
+    cmd.args(["client", "add", "--json", "--signal", signal]);
+    cmd.arg("--config").arg(config::config_dir().join("app-gateway.unused"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("start wftp: {e}"))?;
+    let stdout = child.stdout.take().ok_or("wftp has no output")?;
+    let mut stderr = child.stderr.take().ok_or("wftp has no log output")?;
+    started(child);
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        let Ok(line) = serde_json::from_str::<Line>(&line) else { continue };
+        if let Some(host) = line.host {
+            return Ok(host);
+        }
+        if let Some(code) = line.code {
+            show(code, line.seconds.unwrap_or(60));
+        }
+    }
+    let mut message = String::new();
+    let _ = stderr.read_to_string(&mut message);
+    let message = message.trim();
+    Err(if message.is_empty() { "adding was cancelled".into() } else { message.into() })
+}
+
 /// Starts a private gateway on a free port and returns the address it reports,
 /// so the secret is only ever sent to a process we started ourselves.
-fn start_gateway(cfg: &Host, log: Log) -> Result<(Gateway, SocketAddr), String> {
+fn start_gateway(cfg: &Host, password: &str, log: Log) -> Result<(Gateway, SocketAddr), String> {
     let bin = find_gateway().ok_or(
         "could not find the 'wftp' program (run `make build`, put it on PATH, or set WFTP_BIN)",
     )?;
@@ -134,6 +180,8 @@ fn start_gateway(cfg: &Host, log: Log) -> Result<(Gateway, SocketAddr), String> 
     let mut child = cmd
         // via the environment so it does not show up in the process list
         .env("WFTP_SECRET", &cfg.secret)
+        .env("WFTP_DEVICE", &cfg.device)
+        .env("WFTP_PASSWORD", password)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -163,8 +211,11 @@ fn start_gateway(cfg: &Host, log: Log) -> Result<(Gateway, SocketAddr), String> 
     Ok((gateway, addr))
 }
 
-pub fn connect(cfg: &Host, log: Log) -> Result<Connection, String> {
-    let (gateway, addr) = start_gateway(cfg, log.clone())?;
+pub fn connect(cfg: &Host, password: &str, log: Log) -> Result<Connection, String> {
+    if cfg.device.is_empty() {
+        return Err("this host was saved by an older version: remove it and add it again".into());
+    }
+    let (gateway, addr) = start_gateway(cfg, password, log.clone())?;
     log("connecting to host over WebRTC (this can take a few seconds)...".into());
     let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| format!("connect gateway: {e}"))?;
@@ -177,7 +228,7 @@ pub fn connect(cfg: &Host, log: Log) -> Result<Connection, String> {
         .userauth_password("wftp", &cfg.secret)
         .map_err(|e| format!("gateway login: {e}"))?;
     let sftp = session.sftp().map_err(|e| {
-        format!("could not reach host (wrong id/secret, host offline, or blocked network): {e}")
+        format!("could not reach host (access removed or expired, wrong password, host offline, or blocked network): {e}")
     })?;
     Ok(Connection { host: cfg.identity(), sftp, _session: session, _gateway: gateway })
 }

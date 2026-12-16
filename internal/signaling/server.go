@@ -42,6 +42,8 @@ type Server struct {
 	mu      sync.RWMutex
 	hosts   map[string]*peer
 	clients map[string]*peer
+	// rooms are devices waiting to be added, by the first half of their code.
+	rooms map[string]*room
 }
 
 // UseRegistry keeps host ID claims in the file at path, so that they survive
@@ -65,6 +67,7 @@ func NewServer(log *slog.Logger) *Server {
 		registry: &registry{hosts: map[string]record{}},
 		hosts:    make(map[string]*peer),
 		clients:  make(map[string]*peer),
+		rooms:    make(map[string]*room),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -74,11 +77,12 @@ func NewServer(log *slog.Logger) *Server {
 	}
 }
 
-// Handler returns the HTTP handler exposing /ws, /ice and /healthz.
+// Handler returns the HTTP handler exposing /ws, /ice, /pair and /healthz.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", s.handleWS)
 	mux.HandleFunc("/ice", s.handleICE)
+	mux.HandleFunc("/pair", s.handlePair)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))

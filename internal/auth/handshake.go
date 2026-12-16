@@ -6,8 +6,11 @@
 // from the certificates of the encrypted connection the handshake runs on:
 //
 //	host   -> client : nonceH
-//	client -> host   : nonceC || HMAC(secret, "wftp2 client" || nonceH || nonceC || binding)
-//	host   -> client : HMAC(secret, "wftp2 host" || nonceH || nonceC || binding)
+//	client -> host   : device || nonceC || HMAC(key, "wftp3 client" || device || nonceH || nonceC || binding)
+//	host   -> client : HMAC(key, "wftp3 host" || device || nonceH || nonceC || binding)
+//
+// Every device has its own key, so the host can tell devices apart and remove
+// one without touching the others.
 //
 // Someone sitting between the two sides has to use their own certificates, so
 // the two ends compute different bindings and relayed proofs do not verify.
@@ -25,6 +28,8 @@ import (
 
 const (
 	nonceLen = 32
+	// IDLen is the length of a device ID.
+	IDLen = 16
 	// BindingLen is the required length of a channel binding.
 	BindingLen = sha256.Size
 )
@@ -33,7 +38,7 @@ const (
 var Timeout = 10 * time.Second
 
 // ErrAuthFailed is returned when the peer cannot prove it knows the secret.
-var ErrAuthFailed = errors.New("auth: authentication failed (wrong secret, an out-of-date wftp on one side, or a tampered connection)")
+var ErrAuthFailed = errors.New("auth: authentication failed (access removed or expired, wrong password, an out-of-date wftp on one side, or a tampered connection)")
 
 // Conn is what the handshake runs over.
 type Conn interface {
@@ -41,9 +46,20 @@ type Conn interface {
 	SetDeadline(time.Time) error
 }
 
-func mac(secret []byte, role string, nh, nc, binding []byte) []byte {
-	m := hmac.New(sha256.New, secret)
-	m.Write([]byte("wftp2 " + role))
+// Key derives a device's handshake key from its secret and optional password.
+func Key(secret, password string) []byte {
+	if password == "" {
+		return []byte(secret)
+	}
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte("wftp password\x00" + password))
+	return m.Sum(nil)
+}
+
+func mac(key []byte, role, device string, nh, nc, binding []byte) []byte {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte("wftp3 " + role))
+	m.Write([]byte(device))
 	m.Write(nh)
 	m.Write(nc)
 	m.Write(binding)
@@ -62,35 +78,41 @@ func begin(c Conn, binding []byte) (func() error, error) {
 	return func() error { return c.SetDeadline(time.Time{}) }, nil
 }
 
-// Server runs the host side of the handshake over c.
-func Server(c Conn, secret, binding []byte) error {
+// Server runs the host side of the handshake over c. lookup returns the key of
+// a device that may connect. The device ID is returned even on failure, once it
+// is known.
+func Server(c Conn, lookup func(device string) ([]byte, bool), binding []byte) (string, error) {
 	done, err := begin(c, binding)
 	if err != nil {
-		return err
+		return "", err
 	}
 	nh := make([]byte, nonceLen)
 	if _, err := rand.Read(nh); err != nil {
-		return err
+		return "", err
 	}
 	if _, err := c.Write(nh); err != nil {
-		return fmt.Errorf("auth: send nonce: %w", err)
+		return "", fmt.Errorf("auth: send nonce: %w", err)
 	}
-	resp := make([]byte, nonceLen+sha256.Size)
+	resp := make([]byte, IDLen+nonceLen+sha256.Size)
 	if _, err := io.ReadFull(c, resp); err != nil {
-		return fmt.Errorf("auth: read response: %w", err)
+		return "", fmt.Errorf("auth: read response: %w", err)
 	}
-	nc, got := resp[:nonceLen], resp[nonceLen:]
-	if !hmac.Equal(got, mac(secret, "client", nh, nc, binding)) {
-		return ErrAuthFailed
+	device, nc, got := string(resp[:IDLen]), resp[IDLen:IDLen+nonceLen], resp[IDLen+nonceLen:]
+	key, ok := lookup(device)
+	if !ok || !hmac.Equal(got, mac(key, "client", device, nh, nc, binding)) {
+		return device, ErrAuthFailed
 	}
-	if _, err := c.Write(mac(secret, "host", nh, nc, binding)); err != nil {
-		return fmt.Errorf("auth: send proof: %w", err)
+	if _, err := c.Write(mac(key, "host", device, nh, nc, binding)); err != nil {
+		return device, fmt.Errorf("auth: send proof: %w", err)
 	}
-	return done()
+	return device, done()
 }
 
 // Client runs the client side of the handshake over c and verifies the host.
-func Client(c Conn, secret, binding []byte) error {
+func Client(c Conn, device string, key, binding []byte) error {
+	if len(device) != IDLen {
+		return errors.New("auth: this device has not been added to the host")
+	}
 	done, err := begin(c, binding)
 	if err != nil {
 		return err
@@ -103,16 +125,16 @@ func Client(c Conn, secret, binding []byte) error {
 	if _, err := rand.Read(nc); err != nil {
 		return err
 	}
-	out := append(append([]byte{}, nc...), mac(secret, "client", nh, nc, binding)...)
+	out := append(append([]byte(device), nc...), mac(key, "client", device, nh, nc, binding)...)
 	if _, err := c.Write(out); err != nil {
 		return fmt.Errorf("auth: send response: %w", err)
 	}
 	proof := make([]byte, sha256.Size)
 	if _, err := io.ReadFull(c, proof); err != nil {
-		// The host closes the stream without a proof when our MAC was wrong.
+		// The host closes the stream without a proof when it rejects us.
 		return ErrAuthFailed
 	}
-	if !hmac.Equal(proof, mac(secret, "host", nh, nc, binding)) {
+	if !hmac.Equal(proof, mac(key, "host", device, nh, nc, binding)) {
 		return ErrAuthFailed
 	}
 	return done()

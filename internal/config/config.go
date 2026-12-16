@@ -16,7 +16,8 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// DefaultSignal is the signaling server written into new config templates.
+// DefaultSignal is the signaling server used until another is set: one on
+// this machine, such as "wftp server start".
 const DefaultSignal = "ws://127.0.0.1:8070"
 
 // Placeholder is the secret value in an un-edited client template.
@@ -24,12 +25,14 @@ const Placeholder = "CHANGE_ME"
 
 // Host is the configuration for sharing a folder (host.toml).
 type Host struct {
-	Signal   string   `toml:"signal"`
-	STUN     []string `toml:"stun"`
-	Secret   string   `toml:"secret"`
-	ID       string   `toml:"id"`
-	Root     string   `toml:"root"`
-	ReadOnly bool     `toml:"read_only"`
+	Signal string   `toml:"signal"`
+	STUN   []string `toml:"stun"`
+	// Secret was the one shared by all clients. It is no longer used, and is
+	// still read so that older config files load.
+	Secret   string `toml:"secret"`
+	ID       string `toml:"id"`
+	Root     string `toml:"root"`
+	ReadOnly bool   `toml:"read_only"`
 	// RegistrationToken is only needed on a signaling server that requires it.
 	RegistrationToken string `toml:"registration_token"`
 }
@@ -41,6 +44,9 @@ type Client struct {
 	Secret string   `toml:"secret"`
 	Host   string   `toml:"host"`
 	Listen string   `toml:"listen"`
+	// Device is this device's ID on that host.
+	Device           string `toml:"device"`
+	PasswordRequired bool   `toml:"password_required"`
 }
 
 // Dir returns the directory holding all wftp config and keys:
@@ -164,9 +170,6 @@ func WriteHostTemplate(path string, h Host) error {
 # Signaling server both sides use to find each other.
 signal = %q
 
-# Shared secret. The client must use the same value.
-secret = %q
-
 # ID the client connects to. Must be unique on the signaling server.
 id = %q
 
@@ -181,7 +184,7 @@ read_only = %t
 
 # Extra STUN servers (optional). TURN is provided by the signaling server.
 # stun = ["stun:stun.l.google.com:19302"]
-`, h.Signal, h.Secret, h.ID, h.Root, h.RegistrationToken, h.ReadOnly)
+`, h.Signal, h.ID, h.Root, h.RegistrationToken, h.ReadOnly)
 	return writeNew(path, body)
 }
 
@@ -198,7 +201,7 @@ func WriteClientTemplate(path, secret, host string) error {
 # Signaling server both sides use to find each other.
 signal = %q
 
-# Shared secret. Must match the host's secret.
+# Secret of this device. "wftp client add" fills it in.
 secret = %q
 
 # ID of the host to connect to (the "id" in the host's config).

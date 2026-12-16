@@ -27,6 +27,8 @@ struct AppState {
     /// The built-in editor holds unsaved text.
     dirty: AtomicBool,
     quitting: AtomicBool,
+    /// The process showing codes while a host is being added.
+    adding: Mutex<Option<std::process::Child>>,
     /// The Quick Look window that is open, if any.
     viewer: Mutex<Option<std::process::Child>>,
     /// Bumped by every connect and disconnect, so an abandoned attempt that
@@ -130,14 +132,41 @@ fn set_editor(editor: String) -> Result<HostList, String> {
     .map(|(_, list)| list)
 }
 
+fn stop_adding(state: &AppState) {
+    if let Some(mut child) = lock(&state.adding).take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Shows codes ("pair-code" events) until the owner of a host runs
+/// `wftp add CODE`, then returns that host.
 #[tauri::command]
-fn parse_pairing(code: String) -> Result<Host, String> {
-    config::parse_pairing(&code)
+async fn add_device(app: AppHandle, signal: String) -> Result<Host, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        stop_adding(&state);
+        let handle = app.clone();
+        session::add_device(
+            signal.trim(),
+            |child| *lock(&state.adding) = Some(child),
+            move |code, seconds| {
+                let _ = handle.emit("pair-code", (code, seconds));
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn cancel_add(state: tauri::State<AppState>) {
+    stop_adding(&state);
 }
 
 /// Returns the identity of the machine connected to.
 #[tauri::command]
-async fn connect(app: AppHandle, key: String) -> Result<String, OpError> {
+async fn connect(app: AppHandle, key: String, password: Option<String>) -> Result<String, OpError> {
     blocking(app, move |app, state| {
         let store = config::load().map_err(OpError::Failed)?;
         let host = store.host(&key).ok_or_else(|| OpError::Failed("that host was removed".into()))?;
@@ -148,7 +177,7 @@ async fn connect(app: AppHandle, key: String) -> Result<String, OpError> {
         let mine = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
         // Close the previous host's connection before opening the next.
         *lock(&state.conn) = None;
-        let conn = session::connect(host, log).map_err(OpError::Failed)?;
+        let conn = session::connect(host, password.as_deref().unwrap_or_default(), log).map_err(OpError::Failed)?;
         let mut slot = lock(&state.conn);
         if state.generation.load(Ordering::SeqCst) != mine {
             return Err(OpError::Failed("connection attempt cancelled".into()));
@@ -443,7 +472,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
-            get_hosts, save_host, remove_host, set_editor, parse_pairing, connect, disconnect, list, read_file, save_file, mkdir,
+            get_hosts, save_host, remove_host, set_editor, add_device, cancel_add, connect, disconnect, list, read_file, save_file, mkdir,
             rename, delete, pick_file, upload, download, edit_external, preview, resolve_edit, set_dirty,
             quit
         ])
@@ -477,6 +506,7 @@ fn main() {
         }
         tauri::RunEvent::Exit => {
             let state = app.state::<AppState>();
+            stop_adding(&state);
             close_viewer(&state);
             let _ = std::fs::remove_dir_all(preview_dir());
             if let Ok(mut edits) = state.edits.try_lock() {

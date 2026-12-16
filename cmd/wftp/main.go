@@ -33,15 +33,19 @@ Commands:
 
 Host:
   wftp start [folder]     share a folder (sets up on first run)
-  wftp pair               print the pairing code
+  wftp add CODE           let the device showing CODE connect
+                          [--expires 7d] [--password]  (default: neither)
+  wftp devices            who can connect
+  wftp access NAME        change --expires or --password of a device
+  wftp remove NAME        take access away
   wftp init [folder]      set up without starting
-  settings: root, read_only, signal, id, secret, registration_token, stun
+  settings: root, read_only, signal, id, registration_token, stun
 
 Client:
-  wftp client setup       save the pairing code from the host
+  wftp client add         show a code for the host to add this device
   wftp client start       local SFTP server for Cyberduck and similar
-  wftp client password    print the SFTP password
-  settings: port, listen, signal, host, secret, stun
+  wftp client password    print the password for your SFTP app
+  settings: port, listen, signal, host, password_required, stun
 
 Server:
   wftp server start       default port 8070
@@ -61,9 +65,10 @@ func commandsFor(role string) map[string]func([]string) error {
 	}
 	switch role {
 	case "host":
-		m["init"], m["start"], m["pair"], m["connect"] = cmdInit, cmdStart, cmdPair, cmdConnect
+		m["init"], m["start"], m["connect"] = cmdInit, cmdStart, cmdConnect
+		m["add"], m["devices"], m["access"], m["remove"] = cmdAdd, cmdDevices, cmdAccess, cmdRemove
 	case "client":
-		m["setup"], m["start"], m["password"] = clientSetup, clientStart, clientPassword
+		m["add"], m["start"], m["password"] = clientAdd, clientStart, clientPassword
 	case "server":
 		m["start"] = serverStart
 	}
