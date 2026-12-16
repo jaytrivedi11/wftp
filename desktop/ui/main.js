@@ -152,27 +152,60 @@ function renderHosts() {
     const item = el('li', h.name, {
       title: `${h.id}\n${h.signal}`,
       className: [h.key === state.chosen ? 'selected' : '', online ? 'online' : ''].join(' '),
+      tabIndex: 0,
     });
     // Update classes in place so that a double click still reaches the item.
-    item.onclick = () => {
+    const choose = () => {
       state.chosen = h.key;
       for (const other of $('hosts').children) other.classList.toggle('selected', other === item);
-      renderConnect();
     };
+    item.onclick = choose;
     item.ondblclick = () => switchTo(h.key);
+    item.onkeydown = (e) => { if (e.key === 'Enter') switchTo(h.key); };
+    item.oncontextmenu = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      choose();
+      // The keyboard's menu key gives no position: open next to the host.
+      const box = item.getBoundingClientRect();
+      showMenu(e.clientX || box.left + 16, e.clientY || box.bottom, hostActions(h.key));
+    };
     return item;
   });
   if (!items.length) items.push(el('li', 'No hosts yet. Add one to begin.', { className: 'hint' }));
   $('hosts').replaceChildren(...items);
 }
 
-/** The main button acts on the highlighted host. */
-function renderConnect() {
-  const other = state.chosen !== state.active;
-  const label = { off: 'Connect', connecting: 'Cancel', on: other ? 'Connect' : 'Disconnect' }[state.link];
-  $('connect').textContent = label;
-  $('connect').disabled = state.link === 'off' && !state.chosen;
-  $('edit-host').disabled = $('remove-host').disabled = !state.chosen;
+const toggleLog = () => { $('log').hidden = !$('log').hidden; };
+const logAction = () => [$('log').hidden ? 'Show log' : 'Hide log', toggleLog];
+
+/** The right-click menu of a host. */
+function hostActions(key) {
+  const current = state.link !== 'off' && state.active === key;
+  return [
+    current
+      ? [state.link === 'on' ? 'Disconnect' : 'Cancel connecting', disconnect]
+      : ['Connect', () => switchTo(key)],
+    ['Edit host', () => findHost(key) && hostForm(findHost(key))],
+    ['Remove', () => { state.chosen = key; removeHost(); }, 'danger'],
+    logAction(),
+  ];
+}
+
+function hideMenu() { $('menu').hidden = true; }
+
+function showMenu(x, y, actions) {
+  const menu = $('menu');
+  menu.replaceChildren(...actions.map(([label, run, className = '']) => {
+    const button = el('button', label, { type: 'button', className, role: 'menuitem' });
+    button.onclick = () => { hideMenu(); run(); };
+    return button;
+  }));
+  menu.hidden = false;
+  // Keep it inside the window.
+  menu.style.left = `${Math.min(x, window.innerWidth - menu.offsetWidth - 4)}px`;
+  menu.style.top = `${Math.min(y, window.innerHeight - menu.offsetHeight - 4)}px`;
+  menu.firstElementChild.focus();
 }
 
 async function switchTo(key) {
@@ -281,14 +314,15 @@ const selectedEntry = () => state.entries.find((e) => e.name === state.selected)
 function render() {
   const on = state.link === 'on';
   const editing = !!state.editor;
+  hideMenu();
   renderHosts();
-  renderConnect();
-  $('host').textContent = on ? `connected: ${findHost(state.active)?.name ?? ''}` : '';
-  $('nav').hidden = $('actions').hidden = $('search').hidden = !on || editing;
+  $('nav').hidden = $('actions').hidden = !on || editing;
   $('editor').hidden = !editing;
   $('browser').hidden = !on || editing;
   $('empty').hidden = on || editing;
-  $('empty').textContent = state.link === 'connecting' ? 'Connecting to host over WebRTC…' : 'Not connected.';
+  $('empty').textContent = state.link === 'connecting'
+    ? 'Connecting to host over WebRTC…'
+    : 'Not connected. Double-click a host to connect, or right-click it for more.';
   $('back').disabled = state.cwd === '/';
   renderActions();
 }
@@ -296,7 +330,9 @@ function render() {
 function renderActions() {
   const entry = selectedEntry();
   for (const button of document.querySelectorAll('[data-sel]')) button.disabled = !entry;
-  $('edit').textContent = entry?.is_dir ? 'Open' : 'Edit';
+  const edit = $('edit'); // an icon, so only its name changes
+  edit.title = entry?.is_dir ? 'Open' : 'Edit';
+  edit.setAttribute('aria-label', edit.title);
   if (entry?.is_dir) $('preview').disabled = $('quick').disabled = $('download').disabled = true;
 }
 
@@ -620,15 +656,18 @@ async function onEdit({ type, host, remote, message: text }) {
   }
 }
 
-$('connect').onclick = () => {
-  if (state.link === 'connecting' || (state.link === 'on' && state.chosen === state.active)) disconnect();
-  else switchTo(state.chosen);
-};
 $('settings').onclick = openSettings;
 $('add-host').onclick = addHost;
-$('edit-host').onclick = () => findHost(state.chosen) && hostForm(findHost(state.chosen));
-$('remove-host').onclick = removeHost;
-$('log-toggle').onclick = () => { $('log').hidden = !$('log').hidden; };
+
+// Elsewhere in the sidebar, only the log: it must be reachable with no hosts.
+document.querySelector('aside').oncontextmenu = (e) => {
+  e.preventDefault();
+  showMenu(e.clientX, e.clientY, [logAction()]);
+};
+document.addEventListener('pointerdown', (e) => { if (!$('menu').contains(e.target)) hideMenu(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hideMenu(); });
+window.addEventListener('blur', hideMenu);
+window.addEventListener('resize', hideMenu);
 $('back').onclick = () => navigate(parentOf(state.cwd));
 $('refresh').onclick = refresh;
 $('upload').onclick = upload;

@@ -16,32 +16,26 @@
 
   <section id="content">
   <header>
-    <div class="bar">
-      <button id="connect" class="primary">Connect</button>
-      <button id="edit-host">Edit host</button>
-      <button id="remove-host">Remove</button>
-      <button id="log-toggle">Log</button>
-      <span id="host" class="muted"></span>
-      <span class="spacer"></span>
-      <input id="search" type="search" placeholder="Search this folder (Ctrl/Cmd+F)" hidden>
-    </div>
     <div id="nav" class="bar" hidden>
-      <button id="back" title="Back to parent folder">←</button>
-      <button id="refresh">Refresh</button>
       <nav id="crumbs"></nav>
       <input id="path" type="text" spellcheck="false" hidden>
       <label class="check"><input id="show-hidden" type="checkbox"> Show hidden files</label>
     </div>
     <div id="actions" class="bar" hidden>
-      <button id="upload">Upload</button>
-      <button id="mkdir">New folder</button>
+      <button id="back" class="icon" title="Back to parent folder" aria-label="Back"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6"/></svg></button>
+      <button id="refresh" class="icon" title="Refresh" aria-label="Refresh"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3M20 4v7h-7"/></svg></button>
       <span class="divider"></span>
-      <button id="preview" data-sel title="Look at a picture, video, PDF or document">Preview</button>
-      <button id="edit" data-sel>Edit</button>
-      <button id="quick" data-sel title="Edit inside this app">Quick edit</button>
-      <button id="download" data-sel>Download</button>
-      <button id="rename" data-sel>Rename</button>
-      <button id="delete" data-sel class="danger">Delete</button>
+      <button id="upload" class="icon" title="Upload" aria-label="Upload"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></svg></button>
+      <button id="mkdir" class="icon" title="New folder" aria-label="New folder"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h6l2 2h10v11H3zM12 11v6M9 14h6"/></svg></button>
+      <span class="divider"></span>
+      <button id="preview" data-sel class="icon" title="Preview" aria-label="Preview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button>
+      <button id="edit" data-sel class="icon" title="Edit" aria-label="Edit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16zM13 7l4 4"/></svg></button>
+      <button id="quick" data-sel class="icon" title="Quick edit (inside this app)" aria-label="Quick edit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3L5 14h6l-1 7 8-11h-6z"/></svg></button>
+      <button id="download" data-sel class="icon" title="Download" aria-label="Download"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v12M7 11l5 5 5-5M4 20h16"/></svg></button>
+      <button id="rename" data-sel class="icon" title="Rename" aria-label="Rename"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h6M12 4v16M9 20h6M7 8H3v8h4M17 8h4v8h-4"/></svg></button>
+      <button id="delete" data-sel class="icon danger" title="Delete" aria-label="Delete"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg></button>
+      <span class="spacer"></span>
+      <input id="search" type="search" placeholder="Search this folder (Ctrl/Cmd+F)">
     </div>
   </header>
 
@@ -72,6 +66,8 @@
     <progress id="progress" max="1" hidden></progress>
   </footer>
   </section>
+
+  <div id="menu" role="menu" hidden></div>
 
   <dialog id="dialog">
     <form method="dialog">
