@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"wftp/internal/config"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -15,46 +17,68 @@ var version = "dev"
 
 const usage = `wftp - share a folder and reach it from anywhere over SFTP on WebRTC
 
-On the computer with the files:
-  wftp start [folder]        share a folder in the background (sets up on first run)
-  wftp status                show whether it is running and connected
-  wftp stop                  stop sharing
-  wftp restart               apply changed settings
-  wftp pair                  print the pairing code for the app
-  wftp logs                  show the log
+There are three parts. Each has the same commands:
 
-Settings:
-  wftp config                show settings (the secret is hidden)
-  wftp config set KEY VALUE  change one: root, read_only, signal, id, secret,
-                             registration_token, stun
-  wftp edit                  open the settings file in your editor
+  wftp <command>          the host: the computer with the files
+  wftp client <command>   the computer you connect from (without the desktop app)
+  wftp server <command>   the signaling server that introduces them
 
-On the computer you connect from (without the desktop app):
-  wftp connect               local SFTP server for Cyberduck and similar
+Commands:
+  start                   run in the background
+  stop, restart, status
+  logs                    show the log
+  config                  show settings (secrets are hidden)
+  config set KEY VALUE    change one setting
+  edit                    open the settings file in your editor
 
-Other:
-  wftp init [folder]         set up without starting
-  wftp version
-  wftp help
+Host:
+  wftp start [folder]     share a folder (sets up on first run)
+  wftp pair               print the pairing code
+  wftp init [folder]      set up without starting
+  settings: root, read_only, signal, id, secret, registration_token, stun
 
-Run "wftp <command> -h" for a command's options.
+Client:
+  wftp client setup       save the pairing code from the host
+  wftp client start       local SFTP server for Cyberduck and similar
+  wftp client password    print the SFTP password
+  settings: port, listen, signal, host, secret, stun
+
+Server:
+  wftp server start       default port 8070
+  settings: port, address, registration_token, turn_server, turn_secret
+
+Options: "start --port N" (client and server). Run "wftp <command> -h" for more.
 `
 
-var commands = map[string]func([]string) error{
-	"init":    cmdInit,
-	"start":   cmdStart,
-	"status":  cmdStatus,
-	"stop":    cmdStop,
-	"restart": cmdRestart,
-	"pair":    cmdPair,
-	"logs":    cmdLogs,
-	"config":  cmdConfig,
-	"edit":    cmdEdit,
-	"connect": cmdConnect,
+// commandsFor lists what can follow "wftp", "wftp client" or "wftp server".
+func commandsFor(role string) map[string]func([]string) error {
+	m := map[string]func([]string) error{
+		"config": func(a []string) error { return cmdConfig(role, a) },
+		"edit":   func(a []string) error { return cmdEdit(role, a) },
+	}
+	for _, name := range []string{"status", "stop", "restart", "logs"} {
+		m[name] = func(a []string) error { return control(role, name, a) }
+	}
+	switch role {
+	case "host":
+		m["init"], m["start"], m["pair"], m["connect"] = cmdInit, cmdStart, cmdPair, cmdConnect
+	case "client":
+		m["setup"], m["start"], m["password"] = clientSetup, clientStart, clientPassword
+	case "server":
+		m["start"] = serverStart
+	}
+	return m
 }
 
 func main() {
 	args := os.Args[1:]
+	role := "host"
+	if len(args) > 0 {
+		switch args[0] {
+		case "client", "server", "host":
+			role, args = args[0], args[1:]
+		}
+	}
 	if len(args) == 0 {
 		fmt.Print(usage)
 		return
@@ -67,9 +91,9 @@ func main() {
 		fmt.Println("wftp", version)
 		return
 	}
-	run, ok := commands[args[0]]
+	run, ok := commandsFor(role)[args[0]]
 	if !ok {
-		fmt.Fprintf(os.Stderr, "wftp: unknown command %q. Run 'wftp help'.\n", args[0])
+		fmt.Fprintf(os.Stderr, "wftp: unknown command %q. Run 'wftp help'.\n", strings.Join(os.Args[1:], " "))
 		os.Exit(2)
 	}
 	if err := run(args[1:]); err != nil {
@@ -117,6 +141,8 @@ func parse(fs *flag.FlagSet, args []string, max int) ([]string, error) {
 	}
 	return plain, nil
 }
+
+func defaultPath(explicit, name string) (string, error) { return config.Path(explicit, name) }
 
 func pick(vals ...string) string {
 	for _, v := range vals {

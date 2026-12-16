@@ -50,7 +50,7 @@ On some Debian/Ubuntu releases, also set `TURNSERVER_ENABLED=1` in
 `/etc/default/coturn`.
 
 `wftp-signal` hands hosts and clients one-hour TURN credentials; the TURN secret
-stays on the server. To check the relay, run `wftp connect -relay-only` and
+stays on the server. To check the relay, run `wftp client start --relay-only` and
 connect with an SFTP client. Relayed file traffic uses the server's bandwidth.
 
 **2. Install `wftp`** on each machine (needs Go):
@@ -86,9 +86,30 @@ Repeat for every machine you want in the list.
 
 For Cyberduck and other SFTP clients, use the command line instead:
 ```sh
-wftp connect --init -secret <secret> -host <id>
-wftp connect             # local SFTP server on 127.0.0.1:2222
+wftp client setup        # paste the pairing code
+wftp client start        # local SFTP server on 127.0.0.1:2222
+wftp client password     # the password to type in your SFTP app
 ```
+
+### The same commands for every part
+
+| Host | Client | Signaling server |
+|---|---|---|
+| `wftp start` | `wftp client start [--port N]` | `wftp server start [--port N]` |
+| `wftp stop` | `wftp client stop` | `wftp server stop` |
+| `wftp status` | `wftp client status` | `wftp server status` |
+| `wftp config set KEY VALUE` | `wftp client config set KEY VALUE` | `wftp server config set KEY VALUE` |
+| `wftp edit` | `wftp client edit` | `wftp server edit` |
+
+`restart` and `logs` work the same way. To run your own server, start it and
+point the host at it:
+```sh
+wftp server start --port 9000
+wftp config set signal ws://SERVER_ADDRESS:9000
+wftp restart
+```
+Then pair your clients again, because the pairing code includes the server.
+
 The desktop app:
 
 ```sh

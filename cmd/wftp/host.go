@@ -2,19 +2,14 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
-	"os/exec"
-	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
-	"syscall"
-	"time"
 
 	"wftp/internal/agent"
 	"wftp/internal/config"
@@ -22,78 +17,6 @@ import (
 	"wftp/internal/peer"
 	"wftp/internal/signaling"
 )
-
-// hostFiles are the files belonging to one host config. They sit next to it,
-// so hosts with different configs do not get in each other's way.
-type hostFiles struct{ config, lock, state, log, key string }
-
-func filesFor(explicit string) (hostFiles, error) {
-	path, err := config.Path(explicit, "host.toml")
-	if err != nil {
-		return hostFiles{}, err
-	}
-	if path, err = filepath.Abs(path); err != nil {
-		return hostFiles{}, err
-	}
-	base := strings.TrimSuffix(path, ".toml")
-	return hostFiles{
-		config: path,
-		lock:   base + ".lock",
-		state:  base + ".state.json",
-		log:    base + ".log",
-		key:    filepath.Join(filepath.Dir(path), "signal_key"),
-	}, nil
-}
-
-// state is what a running host reports for "wftp status".
-type state struct {
-	PID      int       `json:"pid"`
-	ID       string    `json:"id"`
-	Root     string    `json:"root"`
-	Signal   string    `json:"signal"`
-	ReadOnly bool      `json:"read_only"`
-	Started  time.Time `json:"started"`
-	Online   bool      `json:"online"`
-	Error    string    `json:"error,omitempty"`
-}
-
-func readState(path string) (state, error) {
-	var s state
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return s, err
-	}
-	return s, json.Unmarshal(data, &s)
-}
-
-func writeState(path string, s state) error {
-	data, err := json.Marshal(s)
-	if err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
-// running reports whether a host holds the lock. The lock is released by the
-// system when the process ends, however it ends.
-func running(f hostFiles) (bool, error) {
-	release, err := acquireLock(f.lock)
-	if errors.Is(err, errLocked) {
-		return true, nil
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil // not even a config folder yet
-	}
-	if err != nil {
-		return false, err
-	}
-	release()
-	return false, nil
-}
 
 // setupFlags are the options that can go into a new config.
 type setupFlags struct {
@@ -113,8 +36,8 @@ func addSetupFlags(fs *flag.FlagSet) setupFlags {
 
 // prepare creates the config on first use, and otherwise saves the folder and
 // options given on the command line. It reports whether the config is new.
-func prepare(fs *flag.FlagSet, o setupFlags, folder string) (hostFiles, bool, error) {
-	f, err := filesFor(*o.cfg)
+func prepare(fs *flag.FlagSet, o setupFlags, folder string) (service, bool, error) {
+	f, err := serviceFor("host", *o.cfg)
 	if err != nil {
 		return f, false, err
 	}
@@ -156,7 +79,7 @@ func prepare(fs *flag.FlagSet, o setupFlags, folder string) (hostFiles, bool, er
 		}
 	})
 	for key, value := range changes {
-		if err := setValue(f.config, key, value); err != nil {
+		if err := setValue("host", f.config, key, value); err != nil {
 			return f, false, err
 		}
 	}
@@ -164,7 +87,7 @@ func prepare(fs *flag.FlagSet, o setupFlags, folder string) (hostFiles, bool, er
 }
 
 // load reads a config and checks it has what sharing needs.
-func load(f hostFiles) (config.Host, error) {
+func loadHost(f service) (config.Host, error) {
 	if _, err := os.Stat(f.config); errors.Is(err, os.ErrNotExist) {
 		return config.Host{}, fmt.Errorf("not set up yet (no %s). Run 'wftp start'", f.config)
 	}
@@ -206,7 +129,7 @@ func cmdInit(args []string) error {
 	if err != nil {
 		return err
 	}
-	h, err := load(f)
+	h, err := loadHost(f)
 	if err != nil {
 		return err
 	}
@@ -225,11 +148,11 @@ func cmdPair(args []string) error {
 	if _, err := parse(fs, args, 0); err != nil {
 		return err
 	}
-	f, err := filesFor(*cfg)
+	f, err := serviceFor("host", *cfg)
 	if err != nil {
 		return err
 	}
-	h, err := load(f)
+	h, err := loadHost(f)
 	if err != nil {
 		return err
 	}
@@ -240,13 +163,13 @@ func cmdPair(args []string) error {
 func cmdStart(args []string) error {
 	fs := newFlags("start")
 	o := addSetupFlags(fs)
-	foreground := fs.Bool("foreground", false, "stay in this terminal (for services such as systemd)")
+	inForeground := fs.Bool("foreground", false, "stay in this terminal (for services such as systemd)")
 	verbose := fs.Bool("v", false, "debug logging")
 	plain, err := parse(fs, args, 1)
 	if err != nil {
 		return err
 	}
-	f, err := filesFor(*o.cfg)
+	f, err := serviceFor("host", *o.cfg)
 	if err != nil {
 		return err
 	}
@@ -259,14 +182,14 @@ func cmdStart(args []string) error {
 	if err != nil {
 		return err
 	}
-	h, err := load(f)
+	h, err := loadHost(f)
 	if err != nil {
 		return err
 	}
-	if *foreground {
-		return serve(f, h, *verbose)
+	if *inForeground {
+		return serveHost(f, h, *verbose)
 	}
-	if err := startBackground(f, *verbose); err != nil {
+	if err := background(f, *verbose); err != nil {
 		return err
 	}
 	if created {
@@ -276,243 +199,25 @@ func cmdStart(args []string) error {
 	return nil
 }
 
-// serve shares the folder until interrupted.
-func serve(f hostFiles, h config.Host, verbose bool) error {
-	release, err := acquireLock(f.lock)
-	if errors.Is(err, errLocked) {
-		return errors.New("already running")
-	}
-	if err != nil {
-		return err
-	}
-	defer release()
-
-	level := slog.LevelInfo
-	if verbose {
-		level = slog.LevelDebug
-	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
-	if len(h.Secret) < 16 {
-		log.Warn("the secret is short and could be guessed; use a random one of 16 characters or more")
-	}
-	hostKey, err := config.LoadOrCreateKey(f.key, signaling.NewKey)
-	if err != nil {
-		return fmt.Errorf("host key: %w", err)
-	}
-
-	st := state{PID: os.Getpid(), ID: h.ID, Root: h.Root, Signal: h.Signal, ReadOnly: h.ReadOnly, Started: time.Now()}
-	report := func(online bool, err error) {
-		st.Online, st.Error = online, ""
+// serveHost shares the folder until interrupted.
+func serveHost(f service, h config.Host, verbose bool) error {
+	details := [][2]string{{"Folder", h.Root}, {"Writes", strconv.FormatBool(!h.ReadOnly)}, {"Host ID", h.ID}, {"Server", h.Signal}}
+	return foreground(f, details, verbose, func(ctx context.Context, log *slog.Logger, report func(bool, error)) error {
+		if len(h.Secret) < 16 {
+			log.Warn("the secret is short and could be guessed; use a random one of 16 characters or more")
+		}
+		hostKey, err := config.LoadOrCreateKey(filepath.Join(filepath.Dir(f.config), "signal_key"), signaling.NewKey)
 		if err != nil {
-			st.Error = err.Error()
+			return fmt.Errorf("host key: %w", err)
 		}
-		if werr := writeState(f.state, st); werr != nil {
-			log.Warn("write state", "err", werr)
-		}
-	}
-	report(false, nil)
-	defer os.Remove(f.state)
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	log.Info("starting", "config", f.config, "signal", h.Signal, "id", h.ID, "root", h.Root, "read_only", h.ReadOnly)
-	err = agent.Run(ctx, agent.Config{
-		Peer: peer.Config{SignalURL: h.Signal, ICEServers: h.STUN, FallbackSTUN: peer.DefaultSTUN, HostKey: hostKey,
-			RegistrationToken: pick(os.Getenv("WFTP_REGISTRATION_TOKEN"), h.RegistrationToken), OnStatus: report, Logger: log},
-		ID:       h.ID,
-		Secret:   h.Secret,
-		Root:     h.Root,
-		ReadOnly: h.ReadOnly,
+		log.Info("starting", "config", f.config, "signal", h.Signal, "id", h.ID, "root", h.Root, "read_only", h.ReadOnly)
+		return agent.Run(ctx, agent.Config{
+			Peer: peer.Config{SignalURL: h.Signal, ICEServers: h.STUN, FallbackSTUN: peer.DefaultSTUN, HostKey: hostKey,
+				RegistrationToken: pick(os.Getenv("WFTP_REGISTRATION_TOKEN"), h.RegistrationToken), OnStatus: report, Logger: log},
+			ID:       h.ID,
+			Secret:   h.Secret,
+			Root:     h.Root,
+			ReadOnly: h.ReadOnly,
+		})
 	})
-	if errors.Is(err, context.Canceled) {
-		return nil
-	}
-	return err
-}
-
-// startBackground runs "start --foreground" as a separate process and waits
-// until it has registered with the signaling server.
-func startBackground(f hostFiles, verbose bool) error {
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	logFile, err := os.OpenFile(f.log, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	defer logFile.Close()
-	args := []string{"start", "--foreground", "--config", f.config}
-	if verbose {
-		args = append(args, "-v")
-	}
-	cmd := exec.Command(exe, args...)
-	cmd.Stdout, cmd.Stderr = logFile, logFile
-	detach(cmd)
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	exited := make(chan struct{})
-	go func() {
-		_ = cmd.Wait()
-		close(exited)
-	}()
-
-	var last state
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
-		select {
-		case <-exited:
-			data, _ := os.ReadFile(f.log)
-			return fmt.Errorf("could not start:\n%s", strings.TrimSpace(string(data)))
-		case <-time.After(100 * time.Millisecond):
-		}
-		if st, err := readState(f.state); err == nil && st.PID == cmd.Process.Pid {
-			last = st
-			if st.Online {
-				fmt.Printf("Sharing %s\nRunning in the background. Use 'wftp status' and 'wftp stop'.\n", st.Root)
-				return nil
-			}
-		}
-	}
-	fmt.Println("Started, but not connected to the signaling server yet. It keeps trying.")
-	if last.Error != "" {
-		fmt.Println("Last error:", last.Error)
-	}
-	return nil
-}
-
-func cmdStatus(args []string) error {
-	fs := newFlags("status")
-	cfg := fs.String("config", "", "config file")
-	if _, err := parse(fs, args, 0); err != nil {
-		return err
-	}
-	f, err := filesFor(*cfg)
-	if err != nil {
-		return err
-	}
-	up, err := running(f)
-	if err != nil {
-		return err
-	}
-	if !up {
-		fmt.Println("Not running. Start it with: wftp start")
-		return nil
-	}
-	st, err := readState(f.state)
-	if err != nil {
-		return fmt.Errorf("running, but its state cannot be read: %w", err)
-	}
-	connection := "connected to the signaling server"
-	if !st.Online {
-		connection = "NOT connected, retrying"
-		if st.Error != "" {
-			connection += " (" + st.Error + ")"
-		}
-	}
-	access := "read and write"
-	if st.ReadOnly {
-		access = "read only"
-	}
-	fmt.Printf("Running (pid %d, for %s)\n  Status:  %s\n  Folder:  %s (%s)\n  Host ID: %s\n  Server:  %s\n",
-		st.PID, time.Since(st.Started).Round(time.Second), connection, st.Root, access, st.ID, st.Signal)
-	return nil
-}
-
-// stopHost stops the background host and reports whether one was running.
-func stopHost(f hostFiles) (bool, error) {
-	up, err := running(f)
-	if err != nil || !up {
-		return false, err
-	}
-	st, err := readState(f.state)
-	if err != nil {
-		return true, fmt.Errorf("cannot tell which process to stop: %w", err)
-	}
-	p, err := os.FindProcess(st.PID)
-	if err != nil {
-		return true, err
-	}
-	if err := terminate(p); err != nil {
-		return true, fmt.Errorf("stop process %d: %w", st.PID, err)
-	}
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
-		if up, err := running(f); err != nil || !up {
-			_ = os.Remove(f.state)
-			return true, err
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return true, fmt.Errorf("process %d did not stop", st.PID)
-}
-
-func cmdStop(args []string) error {
-	fs := newFlags("stop")
-	cfg := fs.String("config", "", "config file")
-	if _, err := parse(fs, args, 0); err != nil {
-		return err
-	}
-	f, err := filesFor(*cfg)
-	if err != nil {
-		return err
-	}
-	was, err := stopHost(f)
-	if err != nil {
-		return err
-	}
-	if was {
-		fmt.Println("Stopped.")
-	} else {
-		fmt.Println("Not running.")
-	}
-	return nil
-}
-
-func cmdRestart(args []string) error {
-	fs := newFlags("restart")
-	cfg := fs.String("config", "", "config file")
-	if _, err := parse(fs, args, 0); err != nil {
-		return err
-	}
-	f, err := filesFor(*cfg)
-	if err != nil {
-		return err
-	}
-	// Check the config first, so a mistake does not leave sharing stopped.
-	if _, err := load(f); err != nil {
-		return err
-	}
-	if _, err := stopHost(f); err != nil {
-		return err
-	}
-	return startBackground(f, false)
-}
-
-func cmdLogs(args []string) error {
-	fs := newFlags("logs")
-	cfg := fs.String("config", "", "config file")
-	if _, err := parse(fs, args, 0); err != nil {
-		return err
-	}
-	f, err := filesFor(*cfg)
-	if err != nil {
-		return err
-	}
-	file, err := os.Open(f.log)
-	if errors.Is(err, os.ErrNotExist) {
-		fmt.Println("No log yet.")
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	// The last 16 KB are enough to see what is going on.
-	if info, err := file.Stat(); err == nil && info.Size() > 16<<10 {
-		if _, err := file.Seek(-16<<10, io.SeekEnd); err != nil {
-			return err
-		}
-	}
-	_, err = io.Copy(os.Stdout, file)
-	return err
 }

@@ -17,12 +17,50 @@ import (
 	"wftp/internal/signaling"
 )
 
-// cmdConnect runs the local SFTP gateway to a remote host.
+// runGateway serves local SFTP and forwards it to the host, until ctx ends.
+func runGateway(ctx context.Context, c config.Client, relayOnly bool, log *slog.Logger, ready func()) error {
+	peerCfg := peer.Config{SignalURL: c.Signal, ICEServers: c.STUN, FallbackSTUN: peer.DefaultSTUN, RelayOnly: relayOnly, AccessToken: signaling.AccessToken(c.Secret), Logger: log}
+	client := peer.NewClient(peerCfg, c.Host,
+		func(s peer.Stream) error { return auth.Client(s, []byte(c.Secret), s.ChannelBinding()) })
+	defer client.Close()
+
+	open := func(ctx context.Context) (io.ReadWriteCloser, error) {
+		s, err := client.OpenStream(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
+
+	dir, _ := config.Dir()
+	gw, err := gateway.Listen(gateway.Config{
+		Listen:      c.Listen,
+		Password:    c.Secret,
+		HostKeyPath: filepath.Join(dir, "gateway_host_key"),
+		Open:        open,
+		Logger:      log,
+	})
+	if err != nil {
+		return fmt.Errorf("start gateway: %w", err)
+	}
+	// The desktop app reads the address from this line.
+	log.Info("SFTP gateway ready (any username, password = shared secret)",
+		"addr", gw.Addr().String(), "host", c.Host, "signal", c.Signal)
+	if ready != nil {
+		ready()
+	}
+	if err := gw.Serve(ctx); err != nil {
+		return fmt.Errorf("gateway stopped: %w", err)
+	}
+	return nil
+}
+
+// cmdConnect runs the gateway with everything given as options. The desktop
+// app uses it; people use "wftp client".
 func cmdConnect(args []string) error {
 	var stun listFlag
 	fs := newFlags("connect")
 	cfgPath := fs.String("config", "", "config file (default ~/.config/wftp/client.toml)")
-	initCfg := fs.Bool("init", false, "write a new config file and exit (use -secret and -host to fill it in)")
 	signalURL := fs.String("signal", "", "signaling server URL (overrides config)")
 	host := fs.String("host", "", "ID of the host to connect to (overrides config)")
 	listen := fs.String("listen", "", "local SFTP listen address (overrides config)")
@@ -38,28 +76,19 @@ func cmdConnect(args []string) error {
 	if err != nil {
 		return err
 	}
-	if *initCfg {
-		if err := config.WriteClientTemplate(path, pick(*secretFlag, os.Getenv("WFTP_SECRET")), *host); err != nil {
-			return err
-		}
-		fmt.Printf("Wrote %s\nSet 'secret' (same as the host's) and 'host' in it, then run: wftp connect\n", path)
-		return nil
-	}
-	cfg, err := config.LoadClient(path)
+	c, err := config.LoadClient(path)
 	if err != nil {
 		return err
 	}
-
-	signalFinal := pick(*signalURL, cfg.Signal, "ws://localhost:8070")
-	hostFinal := pick(*host, cfg.Host)
-	listenFinal := pick(*listen, cfg.Listen, "127.0.0.1:2222")
-	secret := pick(*secretFlag, os.Getenv("WFTP_SECRET"), cfg.Secret)
-	stuns := []string(stun)
-	if len(stuns) == 0 {
-		stuns = cfg.STUN
+	c.Signal = pick(*signalURL, c.Signal, config.DefaultSignal)
+	c.Host = pick(*host, c.Host)
+	c.Listen = pick(*listen, c.Listen, defaultListen)
+	c.Secret = pick(*secretFlag, os.Getenv("WFTP_SECRET"), c.Secret)
+	if len(stun) > 0 {
+		c.STUN = stun
 	}
-	if hostFinal == "" || secret == "" || secret == config.Placeholder {
-		return fmt.Errorf("host and secret are required. Run 'wftp connect --init' to create %s and edit it", path)
+	if c.Host == "" || c.Secret == "" || c.Secret == config.Placeholder {
+		return fmt.Errorf("host and secret are required. Run 'wftp client setup'")
 	}
 
 	level := slog.LevelInfo
@@ -67,38 +96,7 @@ func cmdConnect(args []string) error {
 		level = slog.LevelDebug
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
-	peerCfg := peer.Config{SignalURL: signalFinal, ICEServers: stuns, FallbackSTUN: peer.DefaultSTUN, RelayOnly: *relayOnly, AccessToken: signaling.AccessToken(secret), Logger: log}
-	client := peer.NewClient(peerCfg, hostFinal,
-		func(s peer.Stream) error { return auth.Client(s, []byte(secret), s.ChannelBinding()) })
-	defer client.Close()
-
-	open := func(ctx context.Context) (io.ReadWriteCloser, error) {
-		s, err := client.OpenStream(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return s, nil
-	}
-
-	dir, _ := config.Dir()
-	gw, err := gateway.Listen(gateway.Config{
-		Listen:      listenFinal,
-		Password:    secret,
-		HostKeyPath: filepath.Join(dir, "gateway_host_key"),
-		Open:        open,
-		Logger:      log,
-	})
-	if err != nil {
-		return fmt.Errorf("start gateway: %w", err)
-	}
-	log.Info("SFTP gateway ready (any username, password = shared secret)",
-		"addr", gw.Addr().String(), "host", hostFinal, "signal", signalFinal)
-	if err := gw.Serve(ctx); err != nil {
-		return fmt.Errorf("gateway stopped: %w", err)
-	}
-	return nil
+	return runGateway(ctx, c, *relayOnly, log, nil)
 }
