@@ -170,7 +170,7 @@ make build desktop
 
 1. Click **Add host** and type the shown code on the host.
 2. Double-click the host to connect. Right-click it to edit or remove it, or to
-   see its log.
+   see its log, or to open its screen with **Remote desktop** (Linux hosts).
 3. Double-click a folder to open it, or a file to edit it. Saving in your editor
    uploads the change.
 
@@ -210,8 +210,26 @@ Only ports of the host itself can be reached, not other machines on its network.
 Allowing remote desktop or SSH lets that device **control the computer**, not
 just the shared folder. Removing the permission closes open connections.
 
-To try it without a Linux computer, [deploy/linux-test/run.sh](deploy/linux-test/run.sh)
-starts a Linux host with a desktop in Docker.
+### Try it without a Linux computer
+
+[deploy/linux-test/run.sh](deploy/linux-test/run.sh) starts a Linux host with an
+Xfce desktop in Docker. With a signaling server running (`wftp server start`):
+
+```sh
+deploy/linux-test/run.sh ws://YOUR_COMPUTER_ADDRESS:8070
+```
+
+Use your computer's network address, not `127.0.0.1`, so that the container can
+reach it. Then:
+
+1. In the desktop app, click **Add host** and enter the same address.
+2. Allow the code it shows:
+   `docker exec -it wftp-linux wftp add CODE --ports 5900`
+3. Right-click the new host and choose **Remote desktop**.
+
+Remove the test host with `docker rm -f wftp-linux`. Its VNC server has no
+password and only accepts connections from inside the container; do not copy
+that setting to a shared computer.
 
 ## Commands
 
@@ -279,6 +297,9 @@ This project has **not had an independent security audit**.
 - The desktop app runs one file operation at a time, and a running transfer
   cannot be cancelled.
 - Symlinks are not supported.
+- Remote desktop and port forwarding need a Linux host. They are new, and have
+  only been tried with a macOS client and the Docker test host.
+- Remote desktop has no sound and does not share the clipboard.
 
 ## Development
 
@@ -292,8 +313,8 @@ make desktop-test    # desktop end-to-end test
 cmd/wftp          the wftp command (host, client, server)
 cmd/wftp-signal   stand-alone signaling server
 internal/         signaling, WebRTC, authentication, SFTP, settings, tests
-desktop/          Tauri app: ui/ (HTML, CSS, JS) and src-tauri/ (Rust)
-deploy/           systemd unit and example server settings
+desktop/          Tauri app: ui/ (HTML, CSS, JS, noVNC) and src-tauri/ (Rust)
+deploy/           systemd unit, example server settings, Linux test host
 ```
 
 Bug reports and pull requests are welcome.
