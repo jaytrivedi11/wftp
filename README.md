@@ -1,43 +1,153 @@
-# wftp — SFTP over WebRTC
+# wftp: SFTP over WebRTC
 
-Share a folder from any machine and reach it from any SFTP GUI (Cyberduck,
-etc.) with a direct peer-to-peer WebRTC link — no open ports on the host.
+Share a folder from your computer and open it from anywhere, without opening any
+ports on that computer. Files travel over an encrypted WebRTC connection,
+directly between the two machines when the networks allow it.
 
 ```
-Cyberduck ──SFTP/SSH──▶ wftp (local gateway) ══WebRTC data channel══▶ wftp start (host) ──▶ shared folder
-                                   ╲                                   ╱
-                                    ╲── signaling (offer/answer/ICE) ──╱
-                                            wftp-signal server
+SFTP app ──SFTP──▶ wftp client ══ WebRTC data channel ══▶ wftp host ──▶ shared folder
+                        ╲                                   ╱
+                         ╲──── wftp signaling server ──────╱
+                              (introduces the two sides)
 ```
 
-| Binary        | Role                                                                 |
-|---------------|----------------------------------------------------------------------|
-| `wftp-signal` | Signaling server (WebSocket). Relays SDP/ICE only, never file data.  |
-| `wftp`        | Shares a folder (`wftp start`) or connects to one (`wftp connect`).  |
-| `desktop/`    | Tauri desktop app: file browser + editor; drives the `wftp` gateway. |
+## Features
 
-## Setup (once)
+- **No port forwarding.** The host only makes outgoing connections.
+- **Use any SFTP app** (Cyberduck, `sftp`, ...) or the included desktop app.
+- **Simple device adding.** A new device shows a code that changes every
+  60 seconds. You type it on the host. Only the host can add a device.
+- **Per-device control.** Optional expiry time and password for each device,
+  and you can remove a device at any time.
+- **New encryption keys for every connection**, kept only in memory.
+- **Read-only mode**, and access is confined to the folder you share.
+- **Your own server.** You run the signaling server, and optionally a TURN relay.
+- **Desktop app:** browse, search, upload, download, rename, delete, preview
+  files, edit them in your own editor with automatic upload, or edit in the app.
 
-**1. Signaling server on your VPS (SERVER)**
+## The three parts
+
+| Part             | Runs on                        | Command                              |
+|------------------|--------------------------------|--------------------------------------|
+| Host             | the computer with the files    | `wftp ...`                           |
+| Client           | the computer you connect from  | `wftp client ...` or the desktop app |
+| Signaling server | a machine both sides can reach | `wftp server ...`                    |
+
+The signaling server only helps the two sides find each other. File data never
+passes through it.
+
+## Requirements
+
+- [Go](https://go.dev/dl/) 1.26 or newer
+- For the desktop app only: [Rust](https://rustup.rs) 1.85 or newer and the
+  [Tauri system dependencies](https://tauri.app/start/prerequisites/)
+
+wftp is developed on macOS. The Go programs also compile for Linux and Windows,
+but have had less use there. The desktop app has only been built on macOS.
+
+## Install
+
 ```sh
-make signal-linux                                  # builds bin/linux/wftp-signal
+git clone https://github.com/jaytrivedi11/wftp.git
+cd wftp
+make install     # installs `wftp` to $(go env GOPATH)/bin
+```
+
+Add `$(go env GOPATH)/bin` to your `PATH` if `wftp` is not found.
+
+## Try it on one computer
+
+By default, everything uses a signaling server on your own machine
+(`ws://127.0.0.1:8070`), so you can try it without setting up anything else.
+
+```sh
+wftp server start                 # 1. signaling server
+mkdir -p ~/wftp-share
+wftp start ~/wftp-share           # 2. share a folder
+wftp client add                   # 3. shows a code; leave it open
+```
+
+In a second terminal:
+
+```sh
+wftp add XXXX-XXXX                # 4. the code from step 3
+wftp client start                 # 5. local SFTP server on 127.0.0.1:2222
+wftp client password              # 6. the password for your SFTP app
+sftp -P 2222 wftp@127.0.0.1       # 7. any username works
+```
+
+Stop everything with `wftp client stop`, `wftp stop` and `wftp server stop`.
+
+## Use it between two computers
+
+The signaling server must be reachable by both. A small Linux VPS works well.
+Below, `SERVER` is its address.
+
+### 1. Signaling server
+
+The quickest way, on any machine with wftp installed:
+
+```sh
+wftp server start --port 8070
+```
+
+To run it as a service on a Linux (x86-64) VPS:
+
+```sh
+make signal-linux
 scp bin/linux/wftp-signal deploy/wftp-signal.service root@SERVER:/tmp/
 ssh root@SERVER '
   install -m 755 /tmp/wftp-signal /usr/local/bin/wftp-signal &&
   install -m 644 /tmp/wftp-signal.service /etc/systemd/system/ &&
-  systemctl daemon-reload && systemctl enable --now wftp-signal &&
-  (ufw allow 8070/tcp || true)'
-curl http://SERVER:8070/healthz            # -> ok
+  systemctl daemon-reload && systemctl enable --now wftp-signal'
+curl http://SERVER:8070/healthz          # -> ok
 ```
 
-**Who may register hosts** — put a `REGISTRATION_TOKEN` in
-`/etc/wftp/signal.env` (see `deploy/signal.env.example`), then
-`systemctl restart wftp-signal`. A new host needs it once:
-`wftp start --registration-token <token>`, or
-`wftp config set registration_token <token>`.
+Open port 8070/tcp in the server's firewall.
 
-**TURN relay (recommended)** — needed when the two networks cannot connect
-directly. Run these on the server, from copies of the files in `deploy/`:
+**Restrict who can use your server** (recommended if it is on the internet): set
+`REGISTRATION_TOKEN` in `/etc/wftp/signal.env` (see
+[deploy/signal.env.example](deploy/signal.env.example)), then
+`systemctl restart wftp-signal`. A new host needs the token once:
+`wftp start --registration-token <token>`.
+
+**Use TLS** for real use: put the server behind a reverse proxy that provides
+HTTPS, and use a `wss://` address.
+
+### 2. Host (the computer with the files)
+
+```sh
+wftp stop                                        # only if it is already running
+wftp start --signal ws://SERVER:8070 ~/Documents
+wftp status
+```
+
+The address is saved, so later `wftp start` is enough.
+
+### 3. Client (the computer you connect from)
+
+Desktop app: click **Add host**, enter `ws://SERVER:8070`, and a code appears.
+
+Terminal:
+
+```sh
+wftp client add --signal ws://SERVER:8070
+```
+
+Then, **on the host**, type the code:
+
+```sh
+wftp add KF7Q-M2XD                              # no time limit, no password
+wftp add KF7Q-M2XD --expires 7d --password      # both are optional
+```
+
+### 4. TURN relay (recommended)
+
+Some networks cannot connect directly. A TURN relay covers that case; relayed
+traffic uses your server's bandwidth. Copy `deploy/turnserver.conf.example` and
+`deploy/signal.env.example` to the server, then run these there, in the folder
+that holds them:
+
 ```sh
 apt install coturn
 install -m 640 -g turnserver turnserver.conf.example /etc/turnserver.conf
@@ -46,136 +156,108 @@ $EDITOR /etc/turnserver.conf /etc/wftp/signal.env   # same secret in both, plus 
 ufw allow 3478 && ufw allow 49160:49660/udp
 systemctl enable --now coturn && systemctl restart coturn wftp-signal
 ```
+
 On some Debian/Ubuntu releases, also set `TURNSERVER_ENABLED=1` in
-`/etc/default/coturn`.
+`/etc/default/coturn`. Test the relay with `wftp client start --relay-only`.
 
-`wftp-signal` hands hosts and clients one-hour TURN credentials; the TURN secret
-stays on the server. To check the relay, run `wftp client start --relay-only` and
-connect with an SFTP client. Relayed file traffic uses the server's bandwidth.
+## Desktop app
 
-**2. Install `wftp`** on each machine (needs Go):
 ```sh
-make install             # installs to $(go env GOPATH)/bin; add that to your PATH
+make build desktop
+./desktop/src-tauri/target/release/wftp-desktop
 ```
 
-**3. Share a folder** (on the machine whose files you want to reach)
-```sh
-wftp start ~/Documents   # first run sets up and prints a pairing code
-wftp status
-wftp stop
-```
+1. Click **Add host** and type the shown code on the host.
+2. Double-click the host to connect. Right-click it to edit or remove it, or to
+   see its log.
+3. Double-click a folder to open it, or a file to edit it. Saving in your editor
+   uploads the change.
 
-| Command | What it does |
-|---|---|
-| `wftp start [folder]` | Share a folder in the background. Without a folder: the saved one, or `~/wftp-share` on first run. |
-| `wftp status` / `stop` / `restart` | Check, stop, or apply changed settings. |
-| `wftp pair` | Print the pairing code again. It contains the secret, so treat it like a password. |
-| `wftp config` | Show settings. |
-| `wftp config set read_only true` | Change one setting. |
-| `wftp edit` | Open the settings file in your editor. |
-| `wftp logs` | Show the log. |
+Preview uses Quick Look on macOS, and the default app elsewhere. The app asks
+before replacing a file, including one that changed on the host since you opened
+it.
 
-Settings are in `~/.config/wftp/host.toml`. `wftp start` does not start again
-by itself after a reboot; for that, run `wftp start --foreground` from a
-service manager.
+## Commands
 
-**4. Connect**
-
-In the desktop app (below), click **Add host** and paste the pairing code.
-Repeat for every machine you want in the list.
-
-For Cyberduck and other SFTP clients, use the command line instead:
-```sh
-wftp client setup        # paste the pairing code
-wftp client start        # local SFTP server on 127.0.0.1:2222
-wftp client password     # the password to type in your SFTP app
-```
-
-### The same commands for every part
+The host, client and server share the same basic commands:
 
 | Host | Client | Signaling server |
 |---|---|---|
 | `wftp start` | `wftp client start [--port N]` | `wftp server start [--port N]` |
 | `wftp stop` | `wftp client stop` | `wftp server stop` |
 | `wftp status` | `wftp client status` | `wftp server status` |
+| `wftp logs` | `wftp client logs` | `wftp server logs` |
 | `wftp config set KEY VALUE` | `wftp client config set KEY VALUE` | `wftp server config set KEY VALUE` |
 | `wftp edit` | `wftp client edit` | `wftp server edit` |
 
-`restart` and `logs` work the same way. To run your own server, start it and
-point the host at it:
-```sh
-wftp server start --port 9000
-wftp config set signal ws://SERVER_ADDRESS:9000
-wftp restart
-```
-Then pair your clients again, because the pairing code includes the server.
-
-The desktop app:
+Managing devices (host only):
 
 ```sh
-make build desktop       # builds desktop/src-tauri/target/release/wftp-desktop
-./desktop/src-tauri/target/release/wftp-desktop
-```
-Hosts are saved to `~/.config/wftp/hosts.toml` (an existing `client.toml` is
-imported on first run). Select a host and click **Connect**, or double-click it. Click anywhere on a row to select it; double-click a folder
-to enter it, or a file to open it in your editor (Settings > External editor,
-empty = system default). Saving in the editor uploads the change automatically.
-**Quick edit** edits inside the app instead. The app starts its own `wftp`
-gateway on a free port and stops it on disconnect.
-
-Saves and uploads go to a temporary file that is swapped in when complete. The
-app asks before replacing a file, including one that changed on the host since
-you opened it. External edit copies are kept in `~/.config/wftp/edits/` while
-they hold changes that have not been uploaded.
-
-Run `wftp <command> -h` to see its options.
-
-## Layout
-
-```
-cmd/            entry points (one main per binary)
-internal/
-  signaling/    message types, hub server, client
-  peer/         pion/webrtc wrapper: Host, Client, data-channel streams
-  auth/         mutual HMAC shared-secret handshake (runs on every stream)
-  fsserver/     SFTP file server confined to a root dir (os.Root)
-  gateway/      local SSH server exposing only the sftp subsystem
-  agent/        host-side wiring (peer + auth + fsserver)
-  config/       host.toml / client.toml loading and templates
-  e2e/          full-stack tests
-desktop/         Tauri app: ui/ (HTML, CSS, JS) and src-tauri/ (Rust backend)
-deploy/          systemd unit for the signaling server
+wftp devices                      # who can connect
+wftp access laptop --expires 1h   # change expiry or password
+wftp remove laptop                # take access away
 ```
 
-## Security notes (v1)
+Removal and expiry also end running sessions. Run `wftp <command> -h` for
+options.
 
-- Every connection uses its own key pair, made when it starts and kept only in
-  memory on each side. Signaling carries the fingerprint of the public
-  certificate; private keys are never sent or saved. Encryption keys are agreed
-  with ECDHE, so recorded traffic cannot be decrypted later.
-- Data channels are DTLS-encrypted, and every stream does a mutual HMAC
-  handshake that is bound to the certificates of that connection. A signaling
-  server (or anyone tampering with signaling) that puts itself in the middle
-  fails the handshake. It can still block connections.
-- The secret is the only protection: use the random one `wftp start` makes. A
-  short one could be guessed offline by someone in the middle.
-- A handshake must finish within 10 s, a new connection must authenticate
-  within 30 s, and unauthenticated connections and data channels are capped.
-  Only holders of the secret (and the signaling server) can reach a host to use
-  those slots.
-- `ws://` is unencrypted: the secret is never sent, but host IDs and SDP/ICE
-  metadata (including IP addresses) are visible. Use `wss://` in production.
-- Signaling is authenticated. A host owns its ID through `signal_key` (next to
-  `host.toml`); the first registration claims it. Clients present a token
-  derived from the shared secret and can only talk to that host. Set
-  `REGISTRATION_TOKEN` to control who may claim new IDs.
-- These tokens are sent as they are, so over `ws://` someone watching the
-  network can copy them. They cannot read files with them (that needs the
-  secret), but could take over a host ID. Use `wss://`.
-- A host that loses `signal_key` cannot reclaim its ID: remove the entry from
-  `/var/lib/wftp-signal/hosts.json` and restart the server, or use a new ID.
-- Hosts and clients must run the same handshake version: update them together.
-- Symlinks are unsupported and cannot escape the shared root.
-- TURN credentials go only to authenticated peers. Without
-  `REGISTRATION_TOKEN` anyone can become one by registering a host, so set
-  limits in `turnserver.conf` too.
+`wftp start` does not start again after a reboot. For that, run
+`wftp start --foreground` from a service manager.
+
+## Settings files
+
+Everything is stored in `~/.config/wftp/` (`%AppData%\wftp` on Windows). These
+files can contain secrets: do not share or commit them.
+
+| File | Used by |
+|---|---|
+| `host.toml`, `host.devices.json` | host settings and the list of devices |
+| `client.toml` | command-line client |
+| `hosts.toml` | desktop app |
+| `server.toml` | `wftp server` |
+
+## Security
+
+- Each device gets its own random secret when the host adds it. It is sent
+  through a password-authenticated key exchange
+  ([schollz/pake](https://github.com/schollz/pake)) keyed by the code, so the
+  signaling server cannot read or replace it. A wrong guess uses the code up.
+- Only add codes you can see on your own screen or were given directly.
+- Each connection has its own key pair, and encryption keys are agreed with
+  ECDHE.
+- Every stream does a mutual HMAC handshake bound to that connection's
+  certificates. A device password is part of the handshake and is not stored on
+  the client. Five wrong attempts lock the device for a minute.
+- `ws://` is not encrypted: host IDs, connection metadata and signaling tokens
+  are visible on the network. The tokens cannot read files, but can take over a
+  host ID. Use `wss://`.
+- By default, a public STUN server from Google is used to discover network
+  addresses, unless your signaling server or settings provide one.
+- Share the smallest folder you need. Symlinks are not supported and cannot lead
+  outside the shared folder.
+
+This project has **not had an independent security audit**.
+
+## Known limitations
+
+- The desktop app runs one file operation at a time, and a running transfer
+  cannot be cancelled.
+- Symlinks are not supported.
+
+## Development
+
+```sh
+make test            # Go tests
+make vet
+make desktop-test    # desktop end-to-end test
+```
+
+```
+cmd/wftp          the wftp command (host, client, server)
+cmd/wftp-signal   stand-alone signaling server
+internal/         signaling, WebRTC, authentication, SFTP, settings, tests
+desktop/          Tauri app: ui/ (HTML, CSS, JS) and src-tauri/ (Rust)
+deploy/           systemd unit and example server settings
+```
+
+Bug reports and pull requests are welcome.

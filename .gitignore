@@ -1,3 +1,4 @@
 bin/
 *.env
 hosts.json
+.DS_Store
