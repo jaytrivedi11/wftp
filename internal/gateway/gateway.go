@@ -14,6 +14,8 @@ import (
 	"sync"
 
 	"golang.org/x/crypto/ssh"
+
+	"wftp/internal/pipe"
 )
 
 // Opener opens an authenticated stream to the remote host.
@@ -28,8 +30,10 @@ type Config struct {
 	// HostKeyPath persists the gateway's SSH host key ("" = ephemeral).
 	HostKeyPath string
 	// Open creates a stream to the remote host for each SFTP session.
-	Open   Opener
-	Logger *slog.Logger
+	Open Opener
+	// OpenPort, if set, serves "ssh -L" style forwarding to the host's ports.
+	OpenPort func(ctx context.Context, port int) (io.ReadWriteCloser, error)
+	Logger   *slog.Logger
 }
 
 // Gateway is a running local SFTP-over-SSH listener.
@@ -99,6 +103,10 @@ func (g *Gateway) handleConn(ctx context.Context, nc net.Conn) {
 	go ssh.DiscardRequests(reqs)
 
 	for nch := range chans {
+		if nch.ChannelType() == "direct-tcpip" && g.cfg.OpenPort != nil {
+			go g.handleForward(ctx, nch)
+			continue
+		}
 		if nch.ChannelType() != "session" {
 			_ = nch.Reject(ssh.UnknownChannelType, "only session channels are supported")
 			continue
@@ -109,6 +117,33 @@ func (g *Gateway) handleConn(ctx context.Context, nc net.Conn) {
 		}
 		go g.handleSession(ctx, ch, requests)
 	}
+}
+
+func (g *Gateway) handleForward(ctx context.Context, nch ssh.NewChannel) {
+	var to struct {
+		Host       string
+		Port       uint32
+		OriginHost string
+		OriginPort uint32
+	}
+	if err := ssh.Unmarshal(nch.ExtraData(), &to); err != nil || to.Port == 0 || to.Port > 65535 ||
+		(to.Host != "127.0.0.1" && to.Host != "localhost") {
+		_ = nch.Reject(ssh.Prohibited, "only ports of the host itself (127.0.0.1) can be reached")
+		return
+	}
+	stream, err := g.cfg.OpenPort(ctx, int(to.Port))
+	if err != nil {
+		g.log.Warn("forward port", "port", to.Port, "err", err)
+		_ = nch.Reject(ssh.ConnectionFailed, err.Error())
+		return
+	}
+	ch, reqs, err := nch.Accept()
+	if err != nil {
+		_ = stream.Close()
+		return
+	}
+	go ssh.DiscardRequests(reqs)
+	pipe.Both(ch, stream)
 }
 
 func (g *Gateway) handleSession(ctx context.Context, ch ssh.Channel, reqs <-chan *ssh.Request) {

@@ -186,10 +186,31 @@ function hostActions(key) {
     current
       ? [state.link === 'on' ? 'Disconnect' : 'Cancel connecting', disconnect]
       : ['Connect', () => switchTo(key)],
+    ['Remote desktop', () => remoteDesktop(key)],
     ['Edit host', () => findHost(key) && hostForm(findHost(key))],
     ['Remove', () => { state.chosen = key; removeHost(); }, 'danger'],
     logAction(),
   ];
+}
+
+/** Opens the screen of a host, connecting to it first if needed. */
+async function remoteDesktop(key) {
+  if (state.link !== 'on' || state.active !== key) {
+    await switchTo(key);
+    if (state.link !== 'on' || state.active !== key) return;
+  }
+  const name = findHost(key).name;
+  status('Opening the remote desktop…');
+  try {
+    await window.remoteDesktop.open(`${name}: remote desktop`, async () => {
+      const input = field('VNC password', '', 'password');
+      const ok = await ask({ title: `VNC password for ${name}`, body: [input.wrap], ok: 'Continue' });
+      return ok ? input.input.value : null;
+    }, (why) => status(why ? `Remote desktop ended: ${why}` : 'Remote desktop closed.', !!why));
+    status('Remote desktop open.');
+  } catch (e) {
+    fail(e);
+  }
 }
 
 function hideMenu() { $('menu').hidden = true; }
@@ -426,6 +447,7 @@ async function connect(key) {
 }
 
 async function disconnect() {
+  window.remoteDesktop?.close();
   state.attempt++;
   state.link = 'off';
   render();
@@ -707,7 +729,7 @@ $('path').onkeydown = (e) => {
 };
 
 document.addEventListener('keydown', (e) => {
-  if ($('dialog').open) return;
+  if ($('dialog').open || !$('desktop').hidden) return;
   const mod = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
   const browsing = state.link === 'on' && !state.editor;

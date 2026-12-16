@@ -5,9 +5,13 @@ package agent
 import (
 	"context"
 	"crypto/rand"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +20,7 @@ import (
 	"wftp/internal/devices"
 	"wftp/internal/fsserver"
 	"wftp/internal/peer"
+	"wftp/internal/pipe"
 	"wftp/internal/signaling"
 )
 
@@ -27,6 +32,8 @@ type Config struct {
 	Devices  string
 	Root     string
 	ReadOnly bool
+	// Forward lets devices reach the ports listed for them.
+	Forward bool
 }
 
 const (
@@ -70,7 +77,9 @@ func (g *gate) refresh() bool {
 	defer g.mu.Unlock()
 	g.list = list
 	for s, was := range g.sessions {
-		if d, ok := g.find(was.ID); !ok || !slices.Equal(d.Key, was.Key) {
+		d, ok := g.find(was.ID)
+		port, forwarding := peer.PortOf(s.Label())
+		if !ok || !slices.Equal(d.Key, was.Key) || (forwarding && !slices.Contains(d.Ports, port)) {
 			g.log.Info("closing session: access removed, expired or changed", "device", was.Name)
 			delete(g.sessions, s)
 			go s.Close()
@@ -133,6 +142,34 @@ func (g *gate) done(s peer.Stream) (name string) {
 	return name
 }
 
+// forward connects s to a port of this machine, if the device may reach it.
+func forward(s peer.Stream, enabled bool, d devices.Device, port int, log *slog.Logger) {
+	var conn net.Conn
+	var err error
+	switch {
+	case !enabled:
+		err = errors.New("this host does not forward ports")
+	case !slices.Contains(d.Ports, port):
+		err = fmt.Errorf("this device may not use port %d", port)
+	default:
+		// Only this machine: never others on its network.
+		if conn, err = net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 10*time.Second); err != nil {
+			err = fmt.Errorf("nothing is listening on port %d", port)
+		}
+	}
+	if werr := peer.WriteStatus(s, err); err != nil || werr != nil {
+		log.Warn("port forwarding refused", "device", d.Name, "port", port, "err", errors.Join(err, werr))
+		if conn != nil {
+			_ = conn.Close()
+		}
+		time.Sleep(500 * time.Millisecond) // let the answer arrive before closing
+		return
+	}
+	log.Info("port forwarding started", "device", d.Name, "port", port)
+	pipe.Both(s, conn)
+	log.Info("port forwarding ended", "device", d.Name, "port", port)
+}
+
 // Run shares cfg.Root until ctx is cancelled.
 func Run(ctx context.Context, cfg Config) error {
 	log := cfg.Peer.Logger
@@ -171,9 +208,20 @@ func Run(ctx context.Context, cfg Config) error {
 		defer rwc.Close()
 		s := rwc.(peer.Stream)
 		g.mu.Lock()
-		name := g.sessions[s].Name
+		device, allowed := g.sessions[s]
 		g.mu.Unlock()
+		if !allowed { // removed since it authenticated
+			return
+		}
+		name := device.Name
 		defer g.done(s)
+		if port, ok := peer.PortOf(s.Label()); ok {
+			forward(s, cfg.Forward, device, port, log)
+			return
+		}
+		if s.Label() != peer.SFTPLabel {
+			return
+		}
 		log.Info("sftp session started", "device", name)
 		if err := fsrv.Serve(rwc); err != nil {
 			log.Warn("sftp session ended with error", "device", name, "err", err)

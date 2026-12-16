@@ -89,6 +89,8 @@ pub struct Connection {
     sftp: Sftp,
     _session: Session,
     _gateway: Gateway,
+    /// Where the local gateway listens, and its password.
+    pub gateway: (SocketAddr, String),
 }
 
 pub fn find_gateway() -> Option<PathBuf> {
@@ -230,7 +232,7 @@ pub fn connect(cfg: &Host, password: &str, log: Log) -> Result<Connection, Strin
     let sftp = session.sftp().map_err(|e| {
         format!("could not reach host (access removed or expired, wrong password, host offline, or blocked network): {e}")
     })?;
-    Ok(Connection { host: cfg.identity(), sftp, _session: session, _gateway: gateway })
+    Ok(Connection { host: cfg.identity(), sftp, _session: session, _gateway: gateway, gateway: (addr, cfg.secret.clone()) })
 }
 
 /// Remote paths always use "/", whatever the local platform is.

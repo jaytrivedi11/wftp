@@ -181,6 +181,7 @@ func serveHost(f service, h config.Host, verbose bool) error {
 			Devices:  devicesPath(f),
 			Root:     h.Root,
 			ReadOnly: h.ReadOnly,
+			Forward:  canForward,
 		})
 	})
 }

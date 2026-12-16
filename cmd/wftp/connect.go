@@ -17,13 +17,17 @@ import (
 	"wftp/internal/signaling"
 )
 
-// runGateway serves local SFTP and forwards it to the host, until ctx ends.
-func runGateway(ctx context.Context, c config.Client, password string, relayOnly bool, log *slog.Logger, ready func()) error {
+func newPeerClient(c config.Client, password string, relayOnly bool, log *slog.Logger) *peer.Client {
 	peerCfg := peer.Config{SignalURL: c.Signal, ICEServers: c.STUN, FallbackSTUN: peer.DefaultSTUN, RelayOnly: relayOnly, AccessToken: signaling.AccessToken(c.Secret), Logger: log}
-	client := peer.NewClient(peerCfg, c.Host,
+	return peer.NewClient(peerCfg, c.Host,
 		func(s peer.Stream) error {
 			return auth.Client(s, c.Device, auth.Key(c.Secret, password), s.ChannelBinding())
 		})
+}
+
+// runGateway serves local SFTP and forwards it to the host, until ctx ends.
+func runGateway(ctx context.Context, c config.Client, password string, relayOnly bool, log *slog.Logger, ready func()) error {
+	client := newPeerClient(c, password, relayOnly, log)
 	defer client.Close()
 
 	open := func(ctx context.Context) (io.ReadWriteCloser, error) {
@@ -40,7 +44,14 @@ func runGateway(ctx context.Context, c config.Client, password string, relayOnly
 		Password:    c.Secret,
 		HostKeyPath: filepath.Join(dir, "gateway_host_key"),
 		Open:        open,
-		Logger:      log,
+		OpenPort: func(ctx context.Context, port int) (io.ReadWriteCloser, error) {
+			s, err := client.OpenPort(ctx, port)
+			if err != nil {
+				return nil, err
+			}
+			return s, nil
+		},
+		Logger: log,
 	})
 	if err != nil {
 		return fmt.Errorf("start gateway: %w", err)

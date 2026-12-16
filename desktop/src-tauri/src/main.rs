@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod desktop;
 mod edits;
 mod session;
 #[cfg(test)]
@@ -16,6 +17,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
+use tauri::ipc::{Channel, InvokeBody, Request, Response};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
@@ -34,6 +36,8 @@ struct AppState {
     /// Bumped by every connect and disconnect, so an abandoned attempt that
     /// finishes late is thrown away.
     generation: AtomicU64,
+    /// Sends to the remote desktop, while one is open.
+    desktop: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -419,6 +423,36 @@ async fn resolve_edit(app: AppHandle, host: String, remote: String, overwrite: b
 }
 
 #[tauri::command]
+async fn desktop_open(app: AppHandle, on_data: Channel<Response>) -> Result<(), OpError> {
+    blocking(app, move |_, state| {
+        let (addr, secret) = lock(&state.conn).as_ref().ok_or_else(not_connected)?.gateway.clone();
+        let tx = desktop::open(addr, &secret, desktop::VNC_PORT, move |data| {
+            let _ = on_data.send(Response::new(data.to_vec()));
+        })
+        .map_err(OpError::Failed)?;
+        *lock(&state.desktop) = Some(tx);
+        Ok(())
+    })
+    .await
+}
+
+// Not async: what is typed has to arrive in order.
+#[tauri::command]
+fn desktop_send(state: tauri::State<AppState>, request: Request<'_>) -> Result<(), String> {
+    let InvokeBody::Raw(data) = request.body() else {
+        return Err("expected bytes".into());
+    };
+    let slot = lock(&state.desktop);
+    let tx = slot.as_ref().ok_or("the remote desktop is closed")?;
+    tx.send(data.clone()).map_err(|_| "the remote desktop is closed".into())
+}
+
+#[tauri::command]
+fn desktop_close(state: tauri::State<AppState>) {
+    *lock(&state.desktop) = None;
+}
+
+#[tauri::command]
 fn set_dirty(state: tauri::State<AppState>, dirty: bool) {
     state.dirty.store(dirty, Ordering::SeqCst);
 }
@@ -474,7 +508,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_hosts, save_host, remove_host, set_editor, add_device, cancel_add, connect, disconnect, list, read_file, save_file, mkdir,
             rename, delete, pick_file, upload, download, edit_external, preview, resolve_edit, set_dirty,
-            quit
+            quit, desktop_open, desktop_send, desktop_close
         ])
         .setup(|app| {
             let _ = std::fs::remove_dir_all(preview_dir());

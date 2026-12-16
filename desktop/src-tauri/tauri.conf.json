@@ -9,7 +9,7 @@
     "windows": [
       { "label": "main", "title": "wftp", "width": 960, "height": 640, "minWidth": 640, "minHeight": 400 }
     ],
-    "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost" }
+    "security": { "csp": "default-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost" }
   },
   "bundle": { "active": false, "icon": ["icons/icon.png"] }
 }

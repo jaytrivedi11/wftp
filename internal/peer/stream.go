@@ -27,6 +27,8 @@ type Stream interface {
 	// ChannelBinding identifies the encrypted connection carrying the stream.
 	// Both ends of a direct connection see the same value.
 	ChannelBinding() []byte
+	// Label says what the stream is for: SFTPLabel or PortLabel.
+	Label() string
 }
 
 // stream adapts a detached data channel to Stream, splitting large writes into
@@ -58,6 +60,7 @@ func openStream(pc *webrtc.PeerConnection, dc *webrtc.DataChannel, isHost bool) 
 }
 
 func (s *stream) ChannelBinding() []byte { return s.binding }
+func (s *stream) Label() string          { return s.dc.Label() }
 
 func (s *stream) SetDeadline(t time.Time) error {
 	if err := s.raw.SetReadDeadline(t); err != nil {

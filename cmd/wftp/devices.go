@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -91,6 +93,40 @@ func newPassword() (string, error) {
 	return first, nil
 }
 
+// canForward is false where port forwarding has not been built and tried yet.
+const canForward = runtime.GOOS == "linux"
+
+// parsePorts turns "22,5900" into a list; "none" is an empty one.
+func parsePorts(v string) ([]int, error) {
+	if v == "" || v == "none" {
+		return nil, nil
+	}
+	if !canForward {
+		return nil, errors.New("port forwarding only works on a Linux host for now")
+	}
+	var ports []int
+	for _, part := range strings.Split(v, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil || n < 1 || n > 65535 {
+			return nil, fmt.Errorf("cannot read the ports %q; use for example 5900 or 22,5900 or none", v)
+		}
+		ports = append(ports, n)
+	}
+	slices.Sort(ports)
+	return slices.Compact(ports), nil
+}
+
+func portList(ports []int) string {
+	if len(ports) == 0 {
+		return "none"
+	}
+	var out []string
+	for _, p := range ports {
+		out = append(out, strconv.Itoa(p))
+	}
+	return strings.Join(out, ",")
+}
+
 // cleanName makes a name sent by a device safe to show and unique in list.
 func cleanName(name string, list []devices.Device) string {
 	name = strings.TrimSpace(strings.Map(func(r rune) rune {
@@ -134,6 +170,7 @@ func cmdAdd(args []string) error {
 	name := fs.String("name", "", "name for the device (default: its own)")
 	expires := fs.String("expires", "", "how long it may connect, such as 12h or 7d (default: no limit)")
 	withPassword := fs.Bool("password", false, "also require a password (you are asked for it)")
+	ports := fs.String("ports", "", "ports of this computer it may reach, such as 5900 for remote desktop (default: none)")
 	plain, err := parse(fs, args, 2)
 	if err != nil {
 		return err
@@ -153,6 +190,9 @@ func cmdAdd(args []string) error {
 		return fmt.Errorf("there are already %d devices; remove one first", len(list))
 	}
 	d := devices.New()
+	if d.Ports, err = parsePorts(*ports); err != nil {
+		return err
+	}
 	if _, err := parseExpiry(*expires, time.Now()); err != nil {
 		return err
 	}
@@ -183,7 +223,7 @@ func cmdAdd(args []string) error {
 		return err
 	}
 	exp, pw := describe(d)
-	fmt.Printf("Added %q.\n  Access ends: %s\n  Password:    %s\n", d.Name, exp, pw)
+	fmt.Printf("Added %q.\n  Access ends: %s\n  Password:    %s\n  Ports:       %s\n", d.Name, exp, pw, portList(d.Ports))
 	if up, err := running(s); err == nil && !up {
 		fmt.Println("Sharing is not running. Start it with: wftp start")
 	}
@@ -205,10 +245,10 @@ func cmdDevices(args []string) error {
 		return nil
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
-	fmt.Fprintln(w, "NAME\tACCESS ENDS\tPASSWORD\tADDED\tID")
+	fmt.Fprintln(w, "NAME\tACCESS ENDS\tPASSWORD\tADDED\tPORTS\tID")
 	for _, d := range list {
 		exp, pw := describe(d)
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", d.Name, exp, pw, d.Added.Format("2006-01-02"), d.ID)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", d.Name, exp, pw, d.Added.Format("2006-01-02"), portList(d.Ports), d.ID)
 	}
 	return w.Flush()
 }
@@ -219,12 +259,13 @@ func cmdAccess(args []string) error {
 	expires := fs.String("expires", "", "such as 12h, 7d or never")
 	withPassword := fs.Bool("password", false, "require a new password")
 	noPassword := fs.Bool("no-password", false, "stop requiring a password")
+	ports := fs.String("ports", "", "ports it may reach, such as 5900, or none")
 	plain, err := parse(fs, args, 1)
 	if err != nil {
 		return err
 	}
-	if len(plain) == 0 || (*expires == "" && !*withPassword && !*noPassword) || (*withPassword && *noPassword) {
-		return errors.New("usage: wftp access NAME [--expires 7d|never] [--password | --no-password]")
+	if len(plain) == 0 || (*expires == "" && *ports == "" && !*withPassword && !*noPassword) || (*withPassword && *noPassword) {
+		return errors.New("usage: wftp access NAME [--expires 7d|never] [--password | --no-password] [--ports 5900|none]")
 	}
 	s, list, err := hostList(*cfg)
 	if err != nil {
@@ -236,6 +277,11 @@ func cmdAccess(args []string) error {
 	}
 	if *expires != "" {
 		if list[i].Expires, err = parseExpiry(*expires, time.Now()); err != nil {
+			return err
+		}
+	}
+	if *ports != "" {
+		if list[i].Ports, err = parsePorts(*ports); err != nil {
 			return err
 		}
 	}
@@ -253,7 +299,7 @@ func cmdAccess(args []string) error {
 		return err
 	}
 	exp, pw := describe(list[i])
-	fmt.Printf("%s: access ends %s, password %s.\n", list[i].Name, exp, pw)
+	fmt.Printf("%s: access ends %s, password %s, ports %s.\n", list[i].Name, exp, pw, portList(list[i].Ports))
 	if *withPassword {
 		fmt.Println("On that device, tick 'Ask for a password' in Edit host, or run: wftp client config set password_required true")
 	}

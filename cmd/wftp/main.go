@@ -34,9 +34,10 @@ Commands:
 Host:
   wftp start [folder]     share a folder (sets up on first run)
   wftp add CODE           let the device showing CODE connect
-                          [--expires 7d] [--password]  (default: neither)
+                          [--expires 7d] [--password] [--ports 5900]
+                          (default: none of these)
   wftp devices            who can connect
-  wftp access NAME        change --expires or --password of a device
+  wftp access NAME        change --expires, --password or --ports
   wftp remove NAME        take access away
   wftp init [folder]      set up without starting
   settings: root, read_only, signal, id, registration_token, stun
@@ -45,6 +46,7 @@ Client:
   wftp client add         show a code for the host to add this device
   wftp client start       local SFTP server for Cyberduck and similar
   wftp client password    print the password for your SFTP app
+  wftp client forward N   reach port N of the host here (Linux hosts)
   settings: port, listen, signal, host, password_required, stun
 
 Server:
@@ -69,6 +71,7 @@ func commandsFor(role string) map[string]func([]string) error {
 		m["add"], m["devices"], m["access"], m["remove"] = cmdAdd, cmdDevices, cmdAccess, cmdRemove
 	case "client":
 		m["add"], m["start"], m["password"] = clientAdd, clientStart, clientPassword
+		m["forward"] = cmdForward
 	case "server":
 		m["start"] = serverStart
 	}

@@ -32,6 +32,8 @@ type Device struct {
 	Added    time.Time `json:"added"`
 	// Expires is when access ends; zero means never.
 	Expires time.Time `json:"expires,omitzero"`
+	// Ports on the host's machine the device may reach; none by default.
+	Ports []int `json:"ports,omitempty"`
 }
 
 // New returns a device with fresh credentials and no password or expiry.

@@ -20,6 +20,7 @@ SFTP app ──SFTP──▶ wftp client ══ WebRTC data channel ══▶ wf
 - **Per-device control.** Optional expiry time and password for each device,
   and you can remove a device at any time.
 - **New encryption keys for every connection**, kept only in memory.
+- **Remote desktop and port forwarding** (Linux hosts), off unless you allow it.
 - **Read-only mode**, and access is confined to the folder you share.
 - **Your own server.** You run the signaling server, and optionally a TURN relay.
 - **Desktop app:** browse, search, upload, download, rename, delete, preview
@@ -177,6 +178,41 @@ Preview uses Quick Look on macOS, and the default app elsewhere. The app asks
 before replacing a file, including one that changed on the host since you opened
 it.
 
+## Remote desktop and port forwarding (Linux hosts)
+
+A device can reach nothing but the shared folder until you list the ports it may
+use. On the host:
+
+```sh
+wftp access laptop --ports 5900        # 5900 = remote desktop (VNC)
+wftp access laptop --ports 22,5900     # also SSH
+wftp access laptop --ports none        # take it back
+```
+
+**Remote desktop:** run a VNC server on the host, listening only on the host
+itself. For an X11 session:
+
+```sh
+x11vnc -display :0 -localhost -rfbport 5900 -forever -shared -rfbauth ~/.vnc/passwd
+```
+
+Create the password first with `x11vnc -storepasswd`. Then, in the desktop app,
+right-click the host and choose **Remote desktop**. The viewer is
+[noVNC](https://github.com/novnc/noVNC).
+
+**Any other port:**
+
+```sh
+wftp client forward 22 --local 2200    # then: ssh -X -p 2200 user@127.0.0.1
+```
+
+Only ports of the host itself can be reached, not other machines on its network.
+Allowing remote desktop or SSH lets that device **control the computer**, not
+just the shared folder. Removing the permission closes open connections.
+
+To try it without a Linux computer, [deploy/linux-test/run.sh](deploy/linux-test/run.sh)
+starts a Linux host with a desktop in Docker.
+
 ## Commands
 
 The host, client and server share the same basic commands:
@@ -265,3 +301,6 @@ Bug reports and pull requests are welcome.
 ## License
 
 [MIT](LICENSE) © 2026 Jay Trivedi
+
+The included copy of noVNC in `desktop/ui/novnc/` is under the
+[MPL 2.0](desktop/ui/novnc/LICENSE.txt).

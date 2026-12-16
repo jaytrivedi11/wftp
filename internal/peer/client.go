@@ -60,8 +60,8 @@ type openResult struct {
 	err error
 }
 
-func newPending(pc *webrtc.PeerConnection) (*pendingStream, error) {
-	dc, err := pc.CreateDataChannel("sftp", nil)
+func newPending(pc *webrtc.PeerConnection, label string) (*pendingStream, error) {
+	dc, err := pc.CreateDataChannel(label, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +76,25 @@ func newPending(pc *webrtc.PeerConnection) (*pendingStream, error) {
 // OpenStream returns a new authenticated stream to the host, connecting first
 // if necessary.
 func (c *Client) OpenStream(ctx context.Context) (Stream, error) {
-	s, pc, err := c.open(ctx)
+	return c.openAs(ctx, SFTPLabel)
+}
+
+// OpenPort returns a stream carrying a TCP connection to port on the host's
+// own machine, if the host allows this device to reach it.
+func (c *Client) OpenPort(ctx context.Context, port int) (Stream, error) {
+	s, err := c.openAs(ctx, PortLabel(port))
+	if err != nil {
+		return nil, err
+	}
+	if err := readStatus(s); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (c *Client) openAs(ctx context.Context, label string) (Stream, error) {
+	s, pc, err := c.open(ctx, label)
 	if err != nil {
 		return nil, err
 	}
@@ -98,16 +116,16 @@ func (c *Client) OpenStream(ctx context.Context) (Stream, error) {
 }
 
 // open returns a not yet authenticated stream and the connection carrying it.
-func (c *Client) open(ctx context.Context) (*stream, *webrtc.PeerConnection, error) {
+func (c *Client) open(ctx context.Context, label string) (*stream, *webrtc.PeerConnection, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	var pend *pendingStream
 	var err error
 	if c.pc != nil && c.pc.ConnectionState() == webrtc.PeerConnectionStateConnected {
-		pend, err = newPending(c.pc)
+		pend, err = newPending(c.pc, label)
 	} else {
-		pend, err = c.connect(ctx)
+		pend, err = c.connect(ctx, label)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -129,7 +147,7 @@ func (c *Client) open(ctx context.Context) (*stream, *webrtc.PeerConnection, err
 
 // connect negotiates a fresh PeerConnection and returns the first pending
 // data channel (which must exist before the offer so SCTP is negotiated).
-func (c *Client) connect(ctx context.Context) (*pendingStream, error) {
+func (c *Client) connect(ctx context.Context, label string) (*pendingStream, error) {
 	if c.pc != nil {
 		_ = c.pc.Close()
 		c.pc = nil
@@ -148,7 +166,7 @@ func (c *Client) connect(ctx context.Context) (*pendingStream, error) {
 	if err != nil {
 		return nil, err
 	}
-	pend, err := newPending(pc)
+	pend, err := newPending(pc, label)
 	if err != nil {
 		_ = pc.Close()
 		return nil, err
